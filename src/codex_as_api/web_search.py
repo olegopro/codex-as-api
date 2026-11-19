@@ -22,6 +22,18 @@ _COMMAND_ENV = "CODEX_AS_API_WEB_SEARCH_COMMAND"
 _QUERY_PREFIX = "Perform a web search for the query: "
 _SYSTEM_MARKER = "You run a web search for another Claude model"
 _TIMEOUT = 35.0
+# 🔴 DeepSeek Search отвергает запрос длиннее 128 символов (400 invalid_request_error).
+# Обрезка молча теряла бы хвостовые ключевые слова, а 502 не объясняет модели причину,
+# поэтому длинный запрос возвращается текстом: модель сокращает и повторяет поиск.
+_QUERY_LIMIT = 128
+
+
+class QueryTooLong(Exception):
+    """Запрос длиннее `_QUERY_LIMIT`: поиск не выполняется, причину получает модель."""
+
+    def __init__(self, length: int) -> None:
+        super().__init__(length)
+        self.length = length
 _MAX_OUTPUT = 2 * 1024 * 1024
 _DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\Z")
 
@@ -144,6 +156,8 @@ async def execute(request: SearchRequest) -> list[dict[str, str]]:
     if request.allowed:
         query += " (" + " OR ".join("site:" + d for d in request.allowed) + ")"
     query += "".join(" -site:" + d for d in request.blocked)
+    if len(query) > _QUERY_LIMIT:
+        raise QueryTooLong(len(query))
     process = await asyncio.create_subprocess_exec(
         *command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
@@ -187,23 +201,30 @@ def _text(rows: list[dict[str, str]]) -> str:
 async def search_message(request: SearchRequest, model: str) -> dict[str, Any]:
     started = time.monotonic()
     diagnostic_emit("search_start")
+    performed = False
     if request.max_uses == 0:
         text = "WebSearch error: max_uses_exceeded; no search was performed."
         diagnostic_emit("search_error", reason="search_failed", search_requests=0)
     else:
         try:
             rows = await execute(request)
+        except QueryTooLong as exc:
+            text = (f"WebSearch error: query_too_long ({exc.length} > {_QUERY_LIMIT} characters); "
+                    f"no search was performed. Retry with a shorter query.")
+            diagnostic_emit("search_error", reason="query_too_long", search_requests=0)
         except TimeoutError:
             diagnostic_emit("search_error", reason="search_timeout", search_requests=1)
             raise
         except (OSError, ValueError, KeyError):
             diagnostic_emit("search_error", reason="search_failed", search_requests=1)
             raise
-        text = _text(rows)
-        diagnostic_emit("search_completed", result_count=len(rows), search_requests=1,
-                        elapsed_ms=round((time.monotonic() - started) * 1000))
+        else:
+            performed = True
+            text = _text(rows)
+            diagnostic_emit("search_completed", result_count=len(rows), search_requests=1,
+                            elapsed_ms=round((time.monotonic() - started) * 1000))
     content: list[dict[str, Any]] = []
-    if request.max_uses > 0:
+    if performed:
         # Факт реально выполненного поиска: клиент использует этот блок для searchCount.
         content.append({"type": "server_tool_use", "id": "srvtoolu_" + uuid.uuid4().hex[:24],
                         "name": "web_search", "input": {"query": request.query}})
@@ -212,7 +233,7 @@ async def search_message(request: SearchRequest, model: str) -> dict[str, Any]:
             "content": content, "stop_reason": "end_turn", "stop_sequence": None,
             # Это прямой поиск без LLM-инференса, а не выдуманная оценка токенов провайдера.
             "usage": {"input_tokens": 0, "output_tokens": 0,
-                      "server_tool_use": {"web_search_requests": int(request.max_uses > 0)}}}
+                      "server_tool_use": {"web_search_requests": int(performed)}}}
 
 
 def message_events(message: dict[str, Any]) -> Iterator[str]:

@@ -132,6 +132,21 @@ def test_zero_max_uses_does_not_execute_search(monkeypatch):
     search.assert_not_awaited()
 
 
+def test_overlong_query_reports_reason_instead_of_502(monkeypatch):
+    # DeepSeek Search принимает ≤ 128 символов: раньше backend падал 400 и клиент видел
+    # 502 «WebSearch backend unavailable», теперь модель получает причину и повторяет.
+    request = body()
+    overlong = "Docker Desktop macOS root RCE " * 8
+    assert len(overlong) > web_search._QUERY_LIMIT
+    request["messages"][0]["content"] = [{"type": "text", "text":
+        "Perform a web search for the query: " + overlong}]
+    response = TestClient(server.app).post("/v1/messages", json=request)
+    assert response.status_code == 200, response.text
+    assert "query_too_long" in response.text
+    assert f"> {web_search._QUERY_LIMIT} characters" in response.text
+    assert '"type":"server_tool_use"' not in response.text
+
+
 def test_command_uses_json_stdin_without_shell_or_query_argv(monkeypatch, tmp_path):
     helper = tmp_path / "helper.py"
     helper.write_text("import json,sys\nd=json.load(sys.stdin)\nprint(json.dumps({'results':[{'title':d['query'],"
