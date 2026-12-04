@@ -1111,6 +1111,23 @@ class TestAnthropicRequestToInternal:
             }
         }
 
+    def test_prompt_hook_schema_requires_impossible_as_boolean_for_codex(self):
+        schema = {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}, "reason": {"type": "string"}, "impossible": {"type": "boolean"}},
+            "required": ["ok", "reason"],
+            "additionalProperties": False,
+        }
+        _, _, _, _, _, text = anthropic_request_to_internal(
+            model="test",
+            messages=[{"role": "user", "content": "hi"}],
+            output_config={"format": {"type": "json_schema", "schema": schema}},
+        )
+
+        assert text is not None
+        assert text["format"]["schema"] == {**schema, "required": ["ok", "reason", "impossible"]}
+        assert schema["required"] == ["ok", "reason"]
+
     def test_output_config_format_maps_without_top_level_alias(self):
         _, _, _, _, _, text = anthropic_request_to_internal(
             model="test",

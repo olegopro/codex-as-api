@@ -672,6 +672,19 @@ def anthropic_output_format_to_openai_text(output_format: dict[str, Any] | None)
     typ = output_format.get("type")
     if typ == "json_schema":
         schema = output_format.get("schema")
+        # Claude Code's hook evaluator permits an omitted `impossible`, but Codex
+        # requires every property in strict schemas. The evaluator accepts false, not null.
+        if isinstance(schema, dict) and output_format.get("strict") is not False and schema == {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "reason": {"type": "string"},
+                "impossible": {"type": "boolean"},
+            },
+            "required": ["ok", "reason"],
+            "additionalProperties": False,
+        }:
+            schema = {**schema, "required": ["ok", "reason", "impossible"]}
         name = output_format.get("name", "codex_output_schema")
         fmt: dict[str, Any] = {
             "type": "json_schema",
