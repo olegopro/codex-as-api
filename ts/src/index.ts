@@ -10,12 +10,16 @@ export {
   resolveCodexCliVersion,
   resolveLatestCodexVersion,
   type ChatOptions,
+  type ResponsesRequestOptions,
+  type ResponsesCompactOptions,
   type ReasoningOptions,
   type PromptCacheOptions,
   type ImageReference,
   type StreamEvent,
   type PreparedModel,
   CHATGPT_OAUTH_DEFAULT_BASE_URL,
+  normalizeNativeResponsesInput,
+  normalizeNativeResponsesTools,
 } from "./provider.js";
 export { createApp, main, type CreateAppOptions } from "./server.js";
 export {
@@ -24,8 +28,10 @@ export {
   DEFAULT_REALTIME_V2_VOICE,
   DEFAULT_REALTIME_VOICE,
   REALTIME_CALL_ROUTE,
+  REALTIME_CALL_TIMEOUT_MS,
   REALTIME_SIDEBAND_BASE_URL,
   REALTIME_SIDEBAND_ROUTE_PREFIX,
+  SIDEBAND_HANDSHAKE_TIMEOUT_MS,
   attachRealtimeSideband,
   createRealtimeCall,
   relayRealtimeSideband,
@@ -36,6 +42,7 @@ export {
   type RealtimeCallMode,
   type RealtimeCallResult,
   type RealtimeCallSessionPayload,
+  type SidebandRelayOptions,
 } from "./realtime.js";
 export {
   ChatGPTOAuthError,

@@ -39,6 +39,7 @@ def anthropic_request_to_internal(
     metadata: object = None,
     backend_model: str | None = None,
     structured_tool_results: bool = False,
+    allow_missing_model: bool = False,
 ) -> tuple[
     list[Message], list[ToolSchema] | None, str | dict | None, list[str] | None, str | None, dict[str, Any] | None
 ]:
@@ -46,7 +47,7 @@ def anthropic_request_to_internal(
 
     Returns (messages, tools, tool_choice, stop, reasoning_effort, text).
     """
-    if not isinstance(model, str) or not model:
+    if not (model is None and allow_missing_model) and (not isinstance(model, str) or not model):
         raise ValueError("model must be a non-empty string")
     if backend_model is not None and (
         not isinstance(backend_model, str) or not backend_model or backend_model != backend_model.strip()
@@ -59,6 +60,7 @@ def anthropic_request_to_internal(
         not isinstance(stop_sequences, list) or any(not isinstance(value, str) or not value for value in stop_sequences)
     ):
         raise ValueError("stop_sequences must be an array of non-empty strings")
+    normalized_stop_sequences = stop_sequences if stop_sequences else None
     internal_messages: list[Message] = []
 
     # System prompt → SYSTEM message
@@ -75,12 +77,16 @@ def anthropic_request_to_internal(
         role = msg.get("role")
         content = msg.get("content")
         if role == "system":
-            # Служебные сообщения окружения переносятся в инструкции, не в input.system.
             if not isinstance(content, (str, list)):
-                raise ValueError("Системное сообщение должно содержать строку или массив текста")
+                raise ValueError(f"messages[{index}].content must be a string or array")
             sys_text = _extract_system_text(content)
             if sys_text:
-                internal_messages.append(Message(role=MessageRole.SYSTEM, content=sys_text))
+                # Начальные system-сообщения образуют instructions; поздние заметки
+                # остаются developer-items на своих местах, сохраняя cached prefix.
+                late = any(message.role is not MessageRole.SYSTEM for message in internal_messages)
+                internal_messages.append(
+                    Message(role=MessageRole.DEVELOPER if late else MessageRole.SYSTEM, content=sys_text)
+                )
         elif role == "user":
             _convert_user_message(content, internal_messages, structured_tool_results=structured_tool_results)
         elif role == "assistant":
@@ -97,7 +103,7 @@ def anthropic_request_to_internal(
     reasoning_effort = _convert_reasoning_effort(thinking, output_config, max_tokens)
     text = _convert_output_format(output_format, output_config)
 
-    return internal_messages, internal_tools, internal_tool_choice, stop_sequences, reasoning_effort, text
+    return internal_messages, internal_tools, internal_tool_choice, normalized_stop_sequences, reasoning_effort, text
 
 
 def _extract_system_text(system: str | list[dict[str, Any]]) -> str:
@@ -368,13 +374,10 @@ def _convert_assistant_message(
             data = block.get("data")
             if not isinstance(data, str):
                 raise ValueError(f"Anthropic assistant redacted_thinking block {index} requires string data")
-        elif block_type in {
-            "server_tool_use",
-            "web_search_tool_result",
-        }:
-            raise ValueError(
-                f"Anthropic assistant content block type {block_type!r} cannot be preserved by this facade"
-            )
+        elif block_type == "server_tool_use":
+            text_parts.append(_render_server_tool_use_block(block))
+        elif block_type == "web_search_tool_result":
+            text_parts.append(_render_web_search_tool_result_block(block))
         else:
             if tool_calls:
                 flush()
@@ -487,11 +490,24 @@ def _tool_strict(tool: dict[str, Any], index: int) -> bool:
     return strict
 
 
+def _sanitize_tool_schema(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_sanitize_tool_schema(item) for item in value]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if k == "pattern" and isinstance(v, str) and re.search(r"\\[pP]\{", v):
+                continue
+            out[k] = _sanitize_tool_schema(v)
+        return out
+    return value
+
+
 def _required_tool_schema(tool: dict[str, Any], index: int) -> dict[str, Any]:
     schema = tool.get("input_schema")
     if not isinstance(schema, dict):
         raise ValueError(f"Anthropic tool {index} input_schema must be an object")
-    return schema
+    return cast(dict[str, Any], _sanitize_tool_schema(schema))
 
 
 def _is_anthropic_web_search_tool(tool: dict[str, Any]) -> bool:
@@ -500,6 +516,14 @@ def _is_anthropic_web_search_tool(tool: dict[str, Any]) -> bool:
         and isinstance(tool.get("type"), str)
         and tool["type"] in {"web_search", "web_search_20250305", "web_search_20260209"}
     )
+
+
+def _optional_non_empty_string(value: object, location: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{location} must be a non-empty string")
+    return value
 
 
 def _convert_tool_choice(tc: dict[str, Any] | None) -> str | dict | None:
@@ -550,10 +574,9 @@ def validate_anthropic_metadata(metadata: object) -> None:
         return
     if not isinstance(metadata, dict):
         raise ValueError("metadata must be an object")
-    _reject_unknown_fields(metadata, {"user_id"}, "metadata")
-    user_id = metadata.get("user_id")
-    if user_id is not None and not isinstance(user_id, str):
-        raise ValueError("metadata.user_id must be a string")
+    for key, value in metadata.items():
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"metadata.{key} must be a string")
 
 
 def resolve_anthropic_thinking_options(
@@ -737,9 +760,12 @@ def _render_anthropic_content_block(block: dict[str, Any]) -> str:
     if not isinstance(typ, str) or not typ:
         raise ValueError("Anthropic content block requires a non-empty type")
     if typ == "document":
+        source = block.get("source")
+        if isinstance(source, dict) and source.get("type") in {"text", "content"}:
+            return _render_document_block(block)
         return _render_anthropic_document(block)
     if typ == "search_result":
-        raise ValueError(f"Anthropic content block type {typ!r} cannot be preserved by this facade")
+        return _render_search_result_block(block)
     raise ValueError(f"Anthropic content block type {typ!r} is not supported by this facade")
 
 
@@ -816,13 +842,190 @@ def _extract_pdf_text(raw: bytes) -> str:
     return text
 
 
+def _render_document_block(block: dict[str, Any]) -> str:
+    _validate_nullable_unrepresentable_field(block, "citations", "Anthropic document block")
+    _reject_unknown_fields(
+        block,
+        {"type", "source", "title", "context", "citations"},
+        "Anthropic document block",
+    )
+    source = block.get("source")
+    if not isinstance(source, dict):
+        raise ValueError("Anthropic document block source must be an object")
+    source_type = source.get("type")
+    title = _optional_non_empty_string(block.get("title"), "Anthropic document block.title")
+    context = _optional_non_empty_string(block.get("context"), "Anthropic document block.context")
+    if source_type == "text":
+        _reject_unknown_fields(
+            source,
+            {"type", "media_type", "data"},
+            "Anthropic document block.source",
+        )
+        media_type = source.get("media_type")
+        if media_type is not None and media_type != "text/plain":
+            raise ValueError("Anthropic text document source media_type must be text/plain")
+        data = source.get("data")
+        if not isinstance(data, str):
+            raise ValueError("Anthropic text document source requires string data")
+        return _format_document_text(data, title, context)
+    if source_type == "content":
+        _reject_unknown_fields(
+            source,
+            {"type", "content"},
+            "Anthropic document block.source",
+        )
+        raw_content = source.get("content")
+        if isinstance(raw_content, str):
+            return _format_document_text(raw_content, title, context)
+        if not isinstance(raw_content, list) or not raw_content:
+            raise ValueError(
+                "Anthropic content document source requires a string or non-empty content array"
+            )
+        parts: list[str] = []
+        for index, item in enumerate(raw_content):
+            if not isinstance(item, dict):
+                raise ValueError(f"Anthropic document content[{index}] must be an object")
+            if item.get("type") != "text":
+                raise ValueError(f"Anthropic document content[{index}] must be a text block")
+            _validate_nullable_unrepresentable_field(
+                item,
+                "citations",
+                f"Anthropic document content[{index}]",
+            )
+            _reject_unknown_fields(
+                item,
+                {"type", "text", "citations"},
+                f"Anthropic document content[{index}]",
+            )
+            text = item.get("text")
+            if not isinstance(text, str):
+                raise ValueError(f"Anthropic document content[{index}] requires string text")
+            parts.append(text)
+        return _format_document_text("".join(parts), title, context)
+    raise ValueError(f"Anthropic document source type {source_type!r} is not supported by this facade")
+
+
+def _format_document_text(body: str, title: str | None, context: str | None) -> str:
+    header_parts = ["[document"]
+    if title is not None:
+        header_parts.append(f" title={json.dumps(title, ensure_ascii=False)}")
+    if context is not None:
+        header_parts.append(f" context={json.dumps(context, ensure_ascii=False)}")
+    header_parts.append("]")
+    return f"{''.join(header_parts)}\n{body}\n[/document]"
+
+
+def _render_search_result_block(block: dict[str, Any]) -> str:
+    _validate_nullable_unrepresentable_field(block, "citations", "Anthropic search_result block")
+    _reject_unknown_fields(
+        block,
+        {"type", "source", "url", "title", "content", "citations"},
+        "Anthropic search_result block",
+    )
+    raw_source = block.get("source") if "source" in block else block.get("url")
+    source = _optional_non_empty_string(raw_source, "Anthropic search_result block.source")
+    title = _optional_non_empty_string(block.get("title"), "Anthropic search_result block.title")
+    if source is None or title is None:
+        raise ValueError("Anthropic search_result block requires non-empty source and title")
+    content = block.get("content")
+    if isinstance(content, str):
+        body = content
+    elif isinstance(content, list) and content:
+        parts: list[str] = []
+        for index, item in enumerate(content):
+            if not isinstance(item, dict):
+                raise ValueError(f"Anthropic search_result content[{index}] must be an object")
+            if item.get("type") != "text":
+                raise ValueError(f"Anthropic search_result content[{index}] must be a text block")
+            _validate_nullable_unrepresentable_field(
+                item,
+                "citations",
+                f"Anthropic search_result content[{index}]",
+            )
+            _reject_unknown_fields(
+                item,
+                {"type", "text", "citations"},
+                f"Anthropic search_result content[{index}]",
+            )
+            text = item.get("text")
+            if not isinstance(text, str):
+                raise ValueError(f"Anthropic search_result content[{index}] requires string text")
+            parts.append(text)
+        body = "".join(parts)
+    else:
+        raise ValueError("Anthropic search_result block requires a string or non-empty content array")
+    return (
+        f"[search_result source={json.dumps(source, ensure_ascii=False)} "
+        f"title={json.dumps(title, ensure_ascii=False)}]\n"
+        f"{body}\n[/search_result]"
+    )
+
+
+def _render_server_tool_use_block(block: dict[str, Any]) -> str:
+    _reject_unknown_fields(
+        block,
+        {"type", "id", "name", "input", "caller"},
+        "Anthropic server_tool_use block",
+    )
+    _validate_direct_tool_caller(block, "Anthropic server_tool_use block")
+    tool_id = _optional_non_empty_string(block.get("id"), "Anthropic server_tool_use block.id")
+    name = _optional_non_empty_string(block.get("name"), "Anthropic server_tool_use block.name")
+    if tool_id is None or name is None:
+        raise ValueError("Anthropic server_tool_use block requires non-empty id and name")
+    if name != "web_search":
+        raise ValueError(f"Anthropic server_tool_use name {name!r} is not supported by this facade")
+    tool_input = block.get("input")
+    if not isinstance(tool_input, dict):
+        raise ValueError("Anthropic server_tool_use block.input must be an object")
+    return (
+        f"[server_tool_use id={json.dumps(tool_id, ensure_ascii=False)} "
+        f"name={json.dumps(name, ensure_ascii=False)} "
+        f"input={json.dumps(tool_input, ensure_ascii=False, separators=(',', ':'))}]"
+    )
+
+
+def _render_web_search_tool_result_block(block: dict[str, Any]) -> str:
+    _reject_unknown_fields(
+        block,
+        {"type", "tool_use_id", "content", "caller"},
+        "Anthropic web_search_tool_result block",
+    )
+    _validate_direct_tool_caller(block, "Anthropic web_search_tool_result block")
+    tool_use_id = _optional_non_empty_string(
+        block.get("tool_use_id"),
+        "Anthropic web_search_tool_result block.tool_use_id",
+    )
+    if tool_use_id is None:
+        raise ValueError("Anthropic web_search_tool_result block requires non-empty tool_use_id")
+    content = block.get("content")
+    if not isinstance(content, (list, dict)):
+        raise ValueError(
+            "Anthropic web_search_tool_result block requires a content array or error object"
+        )
+    return (
+        f"[web_search_tool_result tool_use_id={json.dumps(tool_use_id, ensure_ascii=False)}]\n"
+        f"{json.dumps(content, ensure_ascii=False, separators=(',', ':'))}\n[/web_search_tool_result]"
+    )
+
+
 def _validate_nullable_unrepresentable_field(
     value: dict[str, Any],
     field: str,
     location: str,
 ) -> None:
-    if field in value and value[field] is not None:
-        raise ValueError(f"{location}.{field} cannot be preserved by this facade")
+    if field not in value or value[field] is None:
+        return
+    if field == "citations":
+        citations = value[field]
+        if isinstance(citations, list) and not citations:
+            return
+        if (
+            isinstance(citations, dict)
+            and set(citations) == {"enabled"}
+            and citations.get("enabled") is False
+        ):
+            return
+    raise ValueError(f"{location}.{field} cannot be preserved by this facade")
 
 
 def _validate_direct_tool_caller(block: dict[str, Any], location: str) -> None:
@@ -908,7 +1111,7 @@ def internal_response_to_anthropic(
             response = replace(response, content=text, finish_reason="stop")
     content: list[dict[str, Any]] = []
 
-    _reject_unrepresentable_response_events(response.raw)
+    raw_events = _raw_response_events(response.raw)
 
     visible_reasoning_parts: list[str] = []
     _validate_updates_reasoning(thinking_display, response.reasoning_content or "")
@@ -952,6 +1155,39 @@ def internal_response_to_anthropic(
         elif thinking_display == "summarized" and response.reasoning_content:
             content.append({"type": "thinking", "thinking": response.reasoning_content})
 
+    web_search_requests = 0
+    for event in raw_events:
+        if event.get("type") != "web_search_call":
+            continue
+        call_id = event.get("id")
+        if not isinstance(call_id, str) or not call_id:
+            raise ChatGPTOAuthProtocolError("provider web_search_call event requires a non-empty string id")
+        raw_input = event.get("input")
+        query = raw_input.get("query") if isinstance(raw_input, dict) else event.get("query")
+        if not isinstance(query, str):
+            raise ChatGPTOAuthProtocolError("provider web_search_call event requires a string query")
+        sources = event.get("content") if isinstance(event.get("content"), list) else event.get("sources")
+        if not isinstance(sources, list):
+            raise ChatGPTOAuthProtocolError("provider web_search_call event requires a content/sources array")
+        web_search_requests += 1
+        content.append(
+            {
+                "type": "server_tool_use",
+                "id": call_id,
+                "name": "web_search",
+                "input": {"query": query},
+                "caller": {"type": "direct"},
+            }
+        )
+        content.append(
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": call_id,
+                "content": sources,
+                "caller": {"type": "direct"},
+            }
+        )
+
     if response.content:
         content.append({"type": "text", "text": response.content, "citations": None})
 
@@ -974,6 +1210,11 @@ def internal_response_to_anthropic(
         _anthropic_usage_from_internal(response.usage),
         response.raw,
     )
+    if usage_dict.get("server_tool_use") is None and web_search_requests > 0:
+        usage_dict["server_tool_use"] = {
+            "web_search_requests": web_search_requests,
+            "web_fetch_requests": 0,
+        }
 
     result: dict[str, Any] = {
         "id": request_id,
@@ -1009,13 +1250,6 @@ def _raw_response_events(raw: dict | None) -> list[dict[str, Any]]:
             raise ChatGPTOAuthProtocolError(f"provider raw event {index} requires a non-empty string type")
         validated.append(event)
     return validated
-
-
-def _reject_unrepresentable_response_events(raw: dict | None) -> None:
-    if any(event.get("type") == "web_search_call" for event in _raw_response_events(raw)):
-        raise ChatGPTOAuthProtocolError(
-            "provider web_search_call output cannot be represented losslessly by the Anthropic facade"
-        )
 
 
 def _uncached_input_tokens(total: int, cache_read: int | None, cache_write: int | None) -> int:
@@ -1337,6 +1571,7 @@ def _render_anthropic_stream_events(
     block_index = 0
     current_block: str | None = None
     has_tool_calls = False
+    web_search_requests = 0
     pending_thinking_item_id: str | None = None
     pending_thinking_parts: list[str] = []
     saw_pending_thinking_delta = False
@@ -1659,9 +1894,64 @@ def _render_anthropic_stream_events(
             current_block = None
 
         elif typ == "web_search_call":
-            raise ChatGPTOAuthProtocolError(
-                "provider web_search_call output cannot be represented losslessly by the Anthropic facade"
+            _flush_open_unsigned_thinking()
+            if current_block is not None:
+                yield _sse("content_block_stop", {"type": "content_block_stop", "index": block_index})
+                block_index += 1
+            call_id = event.get("id")
+            if not isinstance(call_id, str) or not call_id:
+                raise ChatGPTOAuthProtocolError("provider web_search_call event requires a non-empty string id")
+            raw_input = event.get("input")
+            query = raw_input.get("query") if isinstance(raw_input, dict) else event.get("query")
+            if not isinstance(query, str):
+                raise ChatGPTOAuthProtocolError("provider web_search_call event requires a string query")
+            sources = event.get("content") if isinstance(event.get("content"), list) else event.get("sources")
+            if not isinstance(sources, list):
+                raise ChatGPTOAuthProtocolError("provider web_search_call event requires a content/sources array")
+            web_search_requests += 1
+            yield _sse(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": block_index,
+                    "content_block": {
+                        "type": "server_tool_use",
+                        "id": call_id,
+                        "name": "web_search",
+                        "input": {},
+                        "caller": {"type": "direct"},
+                    },
+                },
             )
+            yield _sse(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": block_index,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps({"query": query}, ensure_ascii=False, separators=(",", ":")),
+                    },
+                },
+            )
+            yield _sse("content_block_stop", {"type": "content_block_stop", "index": block_index})
+            block_index += 1
+            yield _sse(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": block_index,
+                    "content_block": {
+                        "type": "web_search_tool_result",
+                        "tool_use_id": call_id,
+                        "content": sources,
+                        "caller": {"type": "direct"},
+                    },
+                },
+            )
+            yield _sse("content_block_stop", {"type": "content_block_stop", "index": block_index})
+            block_index += 1
+            current_block = None
 
         elif typ == "finish":
             _flush_open_unsigned_thinking()
@@ -1674,6 +1964,11 @@ def _render_anthropic_stream_events(
                 raise ChatGPTOAuthProtocolError("provider finish event finish_reason must be non-empty or null")
             stop_reason = _map_stop_reason(finish_reason, has_tool_calls)
             usage = _anthropic_usage_from_provider(event.get("usage"))
+            if usage.get("server_tool_use") is None and web_search_requests > 0:
+                usage["server_tool_use"] = {
+                    "web_search_requests": web_search_requests,
+                    "web_fetch_requests": 0,
+                }
 
             message_delta: dict[str, Any] = {
                 "type": "message_delta",

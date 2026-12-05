@@ -1,5 +1,85 @@
 # Release Notes
 
+## v1.0.3
+
+### Align ChatGPT Live (GPT Live) defaults with upstream Codex
+
+- Update the default ChatGPT Live model (`DEFAULT_REALTIME_MODEL`) from `gpt-live-1-codex` to `gpt-live-1.1-codex` (matching upstream `openai/codex`).
+- Omit `audio.output.voice` from ChatGPT Live call creation payloads when the caller does not explicitly specify a voice so ChatGPT account voice preferences apply instead of forcing `cove` (explicit `voice` / `audio.output.voice` overrides are still preserved; `DEFAULT_REALTIME_VOICE` updated to `marin`).
+- Add opt-in `sendSessionCloseOnEnd` to `SidebandRelayOptions` so frameless bidirectional live callers can emit `{"type":"session.close"}` before closing the upstream sideband WebSocket.
+
+## v1.0.2
+
+### Hosted web_search no longer fails the whole response
+
+- Skip upstream `web_search_call` sources that carry no usable `url` (e.g. OpenAI built-in
+  data providers) instead of raising a protocol error that failed the entire request with
+  HTTP 502. Anthropic `web_search_result` blocks require a url, so url-less sources are
+  dropped from the projected content and the remaining sources are preserved.
+- Stop treating `response.output_text.annotation.added` as an unsupported semantic event.
+  The `url_citation` annotations it carries are informational and are already present in
+  the final message, so the event is now ignored like any other unknown event rather than
+  aborting the stream the first time the model cites a search result.
+- Fixed in Python, TypeScript, and Rust.
+
+## v1.0.1
+
+### GPT-6.2 reasoning replay and Anthropic/Claude Code compatibility
+
+- Extend signed reasoning replay to GPT-6.2 Sol, GPT-6.2 Astra, and GPT-6.1 Terra.
+- Accept `system` messages within Anthropic conversation history as in-place developer instructions.
+- Accept `temperature`, `top_p`, and `top_k` on `/v1/messages` for SDK compatibility; Codex does not apply these sampling controls.
+- Strip Unicode property escape patterns (`\p{...}` and `\P{...}`) from Anthropic tool schemas for upstream compatibility.
+- Opt into Anthropic model routing with `CODEX_AS_API_SUBAGENT_MODEL` for `claude-*` models, `CODEX_AS_API_COMPACT_MODEL` for compaction, and `CODEX_AS_API_FALLBACK_ON_UNKNOWN_MODEL` for unknown or omitted models.
+- Append usage records for completed streaming and non-streaming `/v1/messages` requests to the JSONL file set by `CODEX_AS_API_USAGE_LOG` (or `MAGI_USAGE_LOG`).
+- Image generation accepts partial image items and empty assistant placeholders, and returns redacted protocol diagnostics for malformed upstream responses. TypeScript and Rust no longer inherit text-model reasoning defaults for images; Python keeps its existing default, and all three still accept explicit reasoning.
+
+## v1.0.0
+
+### Native OpenAI Responses HTTP endpoints, hosted Anthropic WebSearch bridge, and SDK default compatibility across Python, TypeScript, and Rust
+
+- Add native OpenAI Responses HTTP endpoints (`POST /v1/responses` for streaming and non-streaming responses and `POST /v1/responses/compact` for remote compaction) across Python, TypeScript, and Rust (`create_response`/`create_responses_stream`/`compact_responses`, `createResponse`/`createResponsesStream`/`compactResponses`, and `create_native_response`/`stream_prepared_native_responses`/`compact_native_responses` on `ChatGPTOAuthProvider`), including local `previous_response_id` chain replay/commit (including `input: []` continuations), `reasoning.summary` (`auto`, `concise`, `detailed`, `none`), `subagent`/`memgen_request` headers, function and hosted `web_search` tool normalization, and synthesized `output_text`.
+- Bridge hosted Anthropic `web_search` tools (`web_search`, `web_search_20250305`, `web_search_20260209`, including `allowed_domains`, `user_location`, `tool_choice: {"type": "tool", "name": "web_search"}`, and positive integer `max_uses` validated and accepted for Anthropic compatibility without upstream enforcement) on Classic Responses (`responses_lite: false` or `"auto"` when the selected model uses Classic Responses) to Codex hosted `web_search` with `include: ["web_search_call.action.sources"]`, and map upstream `web_search_call` items (`search` including multi-query `action.queries`, `open_page`, and `find_in_page` actions) into Anthropic `server_tool_use` and `web_search_tool_result` blocks plus `usage.server_tool_use` while preserving raw `web_search_call` items on `/v1/responses`.
+- Accept replayed Anthropic `document` (plain-text/content sources), `search_result`, `server_tool_use`, and `web_search_tool_result` content blocks in user, assistant, and `tool_result` message history by rendering structured text representations instead of rejecting multi-turn conversations.
+- Accept standard SDK default/no-op controls that match Codex OAuth behavior: empty `stop: []` and `stop_sequences: []`, `store: false`, `user` metadata on `/v1/chat/completions` and `/v1/images/generations`, `stream_options: {"include_usage": true | false | null}` on streaming endpoints (and `stream_options: null`), Anthropic `metadata` objects with arbitrary string or `null` entries, and `citations: []` or `{"enabled": false}` on Anthropic content blocks.
+- Accept full Anthropic `MessageCreateParams` envelopes on `POST /v1/messages/count_tokens` and `POST /v1/messages/compact` (`temperature`, `top_p`, `top_k`, `stop_sequences`, all valid `tool_choice` variants, and optional `max_tokens` on `/v1/messages/compact`) so callers can pass their existing request payload directly.
+
+## v0.10.2
+
+### Realtime call & sideband deadlines and cross-runtime parity fixes
+
+- Bound `createRealtimeCall` (`POST /v1/realtime/calls`) with a wall-clock deadline
+  (`REALTIME_CALL_TIMEOUT_MS = 15_000`, configurable via `timeoutMs` and `signal`)
+  covering the request and SDP answer read so silent or trickling upstream responses
+  abort with `504` instead of waiting indefinitely.
+- Bound each WebSocket sideband join handshake in `relayRealtimeSideband` /
+  `attachRealtimeSideband` with a wall-clock deadline (`SIDEBAND_HANDSHAKE_TIMEOUT_MS = 10_000`,
+  configurable via `handshakeTimeoutMs`; cleared immediately on `open`), close the
+  client with `4504` (`realtime sideband unavailable (timeout)`) on timeout, and
+  reject the returned Promise on join or validation failure so callers never mark a
+  call live when the sideband WebSocket fails to attach. Forward the HTTP upgrade
+  `voice-session-id` header in `attachRealtimeSideband`.
+- Reject whitespace-only `CODEX_AS_API_ADMIN_KEY` values with `503` (`management_disabled`)
+  in TypeScript and Rust, matching Python.
+- Align Rust `POST /auth/login` request body limit to `4,096` bytes and return `400`
+  (`invalid_request`) when exceeded, matching Python and TypeScript.
+- Derive session-scoped `prompt_cache_key` from `x-claude-code-session-id` on
+  `POST /v1/messages/compact` in Python and TypeScript, matching Rust.
+
+## v0.10.1
+
+### Preserve late system notes across Python, TypeScript and Rust chat histories
+
+- Keep initial `system` messages in top-level `instructions`, and preserve `system`
+  messages appended after conversation history starts at their original positions as
+  `developer` input items across Python, TypeScript and Rust chat requests.
+  Appending per-turn runtime notes after tool results no longer mutates
+  `instructions` or invalidates the cached prefix of the prior conversation history.
+- Remote compaction (`/v1/compact` and `/v1/messages/compact`) remains unchanged so
+  system directives continue to form `instructions` during compaction.
+- Document current preview constraints of OpenAI's public "Sign in with ChatGPT"
+  (`chatgpt.tokens.use.direct`) route in `README.md`.
+
 ## v0.10.0
 
 ### Standalone browser login — no Codex installation required

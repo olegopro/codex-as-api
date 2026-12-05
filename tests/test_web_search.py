@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
@@ -46,6 +46,23 @@ def test_builtin_search_keeps_websearch_and_returns_plain_source_links(monkeypat
     else:
         assert response.json()["stop_reason"] == "end_turn"
         assert response.json()["usage"]["input_tokens"] == 0
+
+
+def test_builtin_search_returns_before_adapter_and_provider(monkeypatch):
+    search = AsyncMock(return_value=[{"title": "Python docs", "url": "https://docs.python.org/3/",
+                                     "snippet": "Real source excerpt", "date": ""}])
+    provider = Mock()
+    adapter = Mock(side_effect=AssertionError("adapter must not run before builtin WebSearch"))
+    monkeypatch.setattr(web_search, "execute", search)
+    monkeypatch.setattr(server, "_get_provider", lambda: provider)
+    monkeypatch.setattr(server, "anthropic_request_to_internal", adapter)
+
+    response = TestClient(server.app).post("/v1/messages", json=body())
+
+    assert response.status_code == 200, response.text
+    assert search.await_count == 1
+    assert provider.mock_calls == []
+    adapter.assert_not_called()
 
 
 def test_plain_user_text_cannot_trigger_search_backend():

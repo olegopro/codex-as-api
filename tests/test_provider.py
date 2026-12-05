@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 import codex_as_api.provider as provider_module
+from codex_as_api import __version__
 from codex_as_api.auth import (
     ChatGPTOAuthCatalogUnavailableError,
     ChatGPTOAuthError,
@@ -54,6 +55,8 @@ from codex_as_api.provider import (
     _web_search_event_from_response_item,
     codex_cli_headers_for_version,
     codex_session_headers,
+    normalize_native_responses_input,
+    normalize_native_responses_tools,
     resolve_codex_cli_version,
     resolve_model_reasoning_effort,
 )
@@ -1780,7 +1783,6 @@ def test_added_response_item_applies_common_optional_field_validation():
         "response.audio.transcript.done",
         "response.refusal.delta",
         "response.refusal.done",
-        "response.output_text.annotation.added",
         "response.custom_tool_call_input.delta",
         "response.custom_tool_call_input.done",
     ],
@@ -1789,6 +1791,17 @@ def test_known_unsupported_semantic_event_types_fail_immediately(event_type):
     with pytest.raises(ChatGPTOAuthProtocolError) as caught:
         _validate_response_event({"type": event_type})
     assert "unsupported semantic type" in str(caught.value)
+
+
+def test_output_text_annotation_added_is_ignored():
+    # url_citation annotations are informational: the citations are already
+    # carried by the final message, so the event must be ignored rather than
+    # failing the whole response.
+    event = {
+        "type": "response.output_text.annotation.added",
+        "annotation": {"type": "url_citation", "url": "https://example.com"},
+    }
+    assert _validate_response_event(event) == event
 
 
 @pytest.mark.parametrize(
@@ -2196,7 +2209,7 @@ def test_codex_cli_headers_include_official_originator_and_versioned_user_agent(
 
     assert headers["originator"] == "codex_cli_rs"
     assert headers["User-Agent"].startswith("codex_cli_rs/0.164.0 (")
-    assert headers["User-Agent"].endswith(") codex-as-api/0.10.0")
+    assert headers["User-Agent"].endswith(f") codex-as-api/{__version__}")
 
 
 def test_codex_cli_headers_reject_unpinned_version():
@@ -2936,7 +2949,7 @@ def test_provider_headers_include_codex_cli_headers(auth_json_factory):
 
     assert headers["originator"] == "codex_cli_rs"
     assert headers["User-Agent"].startswith("codex_cli_rs/0.164.0 (")
-    assert headers["User-Agent"].endswith(") codex-as-api/0.10.0")
+    assert headers["User-Agent"].endswith(f") codex-as-api/{__version__}")
     assert headers["Authorization"].startswith("Bearer ")
 
 
@@ -3560,6 +3573,43 @@ def test_split_instructions_multiple_system_joined():
     assert instructions == "Part one.\n\nPart two."
 
 
+def test_split_instructions_keeps_only_leading_system_prefix_unless_combining_all():
+    messages = [
+        Message(role=MessageRole.SYSTEM, content="S0"),
+        Message(role=MessageRole.SYSTEM, content="S1"),
+        Message(role=MessageRole.USER, content="U0"),
+        Message(role=MessageRole.ASSISTANT, content="A0"),
+        Message(role=MessageRole.SYSTEM, content="S2"),
+        Message(role=MessageRole.SYSTEM, content="S3"),
+        Message(role=MessageRole.USER, content="U1"),
+    ]
+    chat_instructions, chat_items = _split_instructions_and_input(
+        messages,
+        preserve_system_positions=True,
+    )
+    compact_instructions, compact_items = _split_instructions_and_input(messages)
+    assert chat_instructions == "S0\n\nS1"
+    assert [
+        (item["role"], item["content"][0]["text"])
+        for item in chat_items
+    ] == [
+        ("user", "U0"),
+        ("assistant", "A0"),
+        ("developer", "S2"),
+        ("developer", "S3"),
+        ("user", "U1"),
+    ]
+    assert compact_instructions == "S0\n\nS1\n\nS2\n\nS3"
+    assert [
+        (item["role"], item["content"][0]["text"])
+        for item in compact_items
+    ] == [
+        ("user", "U0"),
+        ("assistant", "A0"),
+        ("user", "U1"),
+    ]
+
+
 @pytest.mark.parametrize("backend", ["codex", "siwc"])
 @pytest.mark.parametrize("with_reasoning", [False, True])
 def test_responses_payload_keeps_late_system_notes_after_tool_results(backend, with_reasoning):
@@ -4024,6 +4074,45 @@ def test_tool_schema_to_response_dict_web_search():
     }
 
 
+def test_web_search_event_skips_sources_without_a_usable_url():
+    result = _web_search_event_from_response_item(
+        {
+            "type": "web_search_call",
+            "id": "ws_urlless",
+            "action": {
+                "type": "search",
+                "query": "weather",
+                "sources": [
+                    {"title": "Built-in weather data"},
+                    {"url": ""},
+                    {"url": None},
+                    {"url": "https://example.com", "title": "Example"},
+                ],
+            },
+        }
+    )
+    assert result is not None
+    assert result["content"] == [
+        {"type": "web_search_result", "url": "https://example.com", "title": "Example"},
+    ]
+
+
+@pytest.mark.parametrize("bad_url", [123, True, {}, ["https://example.com"]])
+def test_web_search_event_rejects_non_string_source_url(bad_url):
+    with pytest.raises(ChatGPTOAuthProtocolError):
+        _web_search_event_from_response_item(
+            {
+                "type": "web_search_call",
+                "id": "ws_bad_url",
+                "action": {
+                    "type": "search",
+                    "query": "weather",
+                    "sources": [{"url": bad_url}],
+                },
+            }
+        )
+
+
 def test_web_search_event_from_response_item_action_sources():
     result = _web_search_event_from_response_item(
         {
@@ -4076,7 +4165,6 @@ def test_web_search_event_from_response_item_action_sources():
             "id": "ws_1",
             "action": {"type": "search", "query": "q", "queries": "bad", "sources": []},
         },
-        {"type": "web_search_call", "id": "ws_1", "action": {"type": "search", "queries": ["a", "b"], "sources": []}},
         {
             "type": "web_search_call",
             "id": "ws_1",
@@ -4087,12 +4175,22 @@ def test_web_search_event_from_response_item_action_sources():
         {
             "type": "web_search_call",
             "id": "ws_1",
-            "action": {"type": "open_page", "url": "https://example.test", "sources": []},
+            "action": {"type": "open_page", "url": 123},
         },
         {
             "type": "web_search_call",
             "id": "ws_1",
-            "action": {"type": "find_in_page", "pattern": "needle", "sources": []},
+            "action": {"type": "open_page", "url": "https://example.test", "sources": "bad"},
+        },
+        {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "action": {"type": "find_in_page", "pattern": 123},
+        },
+        {
+            "type": "web_search_call",
+            "id": "ws_1",
+            "action": {"type": "find_in_page", "pattern": "needle", "url": 123},
         },
         {"type": "web_search_call", "id": "ws_1", "action": {"type": "future", "sources": []}},
         {
@@ -4113,10 +4211,80 @@ def test_web_search_event_rejects_fallback_or_malformed_fields(item):
 
 
 @pytest.mark.parametrize(
+    ("action", "expected_query", "expected_content"),
+    [
+        (
+            {"type": "open_page", "url": "https://example.test"},
+            "open_page: https://example.test",
+            [],
+        ),
+        (
+            {"type": "open_page", "url": None, "sources": None},
+            "open_page",
+            [],
+        ),
+        (
+            {
+                "type": "open_page",
+                "url": "   ",
+                "sources": [{"url": "https://example.test", "title": "Example"}],
+            },
+            "open_page",
+            [{"type": "web_search_result", "url": "https://example.test", "title": "Example"}],
+        ),
+        (
+            {"type": "find_in_page", "pattern": "needle", "url": "https://example.test"},
+            "find_in_page: needle (https://example.test)",
+            [],
+        ),
+        (
+            {"type": "find_in_page", "pattern": "needle", "url": None, "sources": None},
+            "find_in_page: needle",
+            [],
+        ),
+        (
+            {"type": "find_in_page", "url": "https://example.test"},
+            "find_in_page: https://example.test",
+            [],
+        ),
+        (
+            {"type": "find_in_page", "pattern": "", "url": "   "},
+            "find_in_page",
+            [],
+        ),
+        (
+            {
+                "type": "find_in_page",
+                "pattern": "needle",
+                "sources": [{"url": "https://example.test", "page_age": "1d"}],
+            },
+            "find_in_page: needle",
+            [{"type": "web_search_result", "url": "https://example.test", "page_age": "1d"}],
+        ),
+    ],
+)
+def test_web_search_event_projects_open_page_and_find_in_page_actions(
+    action,
+    expected_query,
+    expected_content,
+):
+    event = _web_search_event_from_response_item(
+        {"type": "web_search_call", "id": "ws_page_1", "action": action}
+    )
+    assert event == {
+        "type": "web_search_call",
+        "id": "ws_page_1",
+        "input": {"query": expected_query},
+        "content": expected_content,
+    }
+
+
+@pytest.mark.parametrize(
     ("action", "expected"),
     [
         ({"query": "direct", "queries": None, "sources": []}, "direct"),
         ({"query": None, "queries": ["fallback"], "sources": []}, "fallback"),
+        ({"query": None, "queries": ["a", "b"], "sources": []}, "a | b"),
         ({"query": "", "sources": []}, ""),
         ({"query": "same", "queries": ["same"], "sources": []}, "same"),
     ],
@@ -4585,7 +4753,7 @@ def test_provider_injects_dynamic_npm_version_across_catalog_responses_and_401_r
     for full_url, headers in observed_requests:
         assert full_url == "https://example.test/codex/models?client_version=0.175.2"
         assert headers["user-agent"].startswith("codex_cli_rs/0.175.2 (")
-        assert headers["user-agent"].endswith(") codex-as-api/0.10.0")
+        assert headers["user-agent"].endswith(f") codex-as-api/{__version__}")
 
 
 def test_provider_cold_version_resolver_failure_raises_typed_503(auth_json_factory, monkeypatch):
@@ -4685,7 +4853,7 @@ def test_responses_payload_replays_all_25_compatible_model_pairs(
 
     provider = ChatGPTOAuthProvider()
     models = sorted(REASONING_COMPATIBLE_MODELS)
-    assert len(models) == 5
+    assert len(models) == 8
 
     base_entry = deepcopy(model_catalog_document["models"][0])
     base_entry["use_responses_lite"] = False
@@ -4832,3 +5000,249 @@ def test_agent_thread_headers_apply_only_to_legacy_thread_identity(monkeypatch, 
         list(provider.chat_stream([], agent_thread_id="agent-thread", _prepared_request=prepared))
     routing = {name: value for name, value in seen[0].items() if name in {"thread-id", "x-client-request-id"}}
     assert routing == expected
+
+
+def test_web_search_event_joins_multi_query_when_query_matches_queries():
+    event = _web_search_event_from_response_item(
+        {
+            "type": "web_search_call",
+            "id": "ws_multi",
+            "action": {
+                "type": "search",
+                "query": "alpha",
+                "queries": ["alpha", "beta"],
+                "sources": [],
+            },
+        }
+    )
+    assert event is not None
+    assert event["input"] == {"query": "alpha | beta"}
+
+    with pytest.raises(ChatGPTOAuthProtocolError, match="conflicts with queries"):
+        _web_search_event_from_response_item(
+            {
+                "type": "web_search_call",
+                "id": "ws_conflict",
+                "action": {
+                    "type": "search",
+                    "query": "gamma",
+                    "queries": ["alpha", "beta"],
+                    "sources": [],
+                },
+            }
+        )
+
+
+def test_normalize_native_responses_input_and_tools_parity():
+    assert normalize_native_responses_input([], target_model="gpt-5.6-sol", allow_empty=True) == []
+    with pytest.raises(ChatGPTOAuthInvalidRequestError):
+        normalize_native_responses_input([], target_model="gpt-5.6-sol", allow_empty=False)
+
+    normalized = normalize_native_responses_input(
+        [
+            {
+                "type": "reasoning",
+                "id": "rs_keep",
+                "model": "gpt-5.6-sol",
+                "encrypted_content": "enc_keep",
+                "summary": [{"type": "summary_text", "text": "keep"}],
+            },
+            {
+                "type": "reasoning",
+                "id": "rs_drop",
+                "model": "gpt-5.5",
+                "encrypted_content": "enc_drop",
+                "summary": [],
+            },
+        ],
+        target_model="gpt-5.6-sol",
+    )
+    assert normalized == [
+        {
+            "type": "reasoning",
+            "id": "rs_keep",
+            "encrypted_content": "enc_keep",
+            "summary": [{"type": "summary_text", "text": "keep"}],
+        }
+    ]
+    with pytest.raises(ChatGPTOAuthInvalidRequestError, match="trimmed"):
+        normalize_native_responses_input(
+            [{"type": "reasoning", "id": "rs_bad", "model": " gpt-5.6-sol ", "encrypted_content": "enc"}]
+        )
+
+    assert normalize_native_responses_tools(
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "nested_fn",
+                    "description": "Nested",
+                    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                    "strict": True,
+                },
+            },
+            {"type": "web_search_preview", "search_context_size": "low"},
+            {"type": "web_search_preview_2025_03_11"},
+        ]
+    ) == [
+        {
+            "type": "function",
+            "name": "nested_fn",
+            "description": "Nested",
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+            "strict": True,
+        },
+        {"type": "web_search", "search_context_size": "low"},
+        {"type": "web_search"},
+    ]
+
+    for bad_tools in (
+        [{"type": "function", "function": "bad"}],
+        [{"type": "function", "name": "f", "parameters": "bad"}],
+        [{"type": "function", "name": "f", "strict": "yes"}],
+        [{"type": "code_interpreter"}],
+    ):
+        with pytest.raises(ChatGPTOAuthInvalidRequestError):
+            normalize_native_responses_tools(bad_tools)
+
+
+def test_compact_responses_retains_all_items_and_completed_output_fallback_chains(monkeypatch):
+    provider = ChatGPTOAuthProvider()
+    seen_payloads: list[dict[str, object]] = []
+    call_count = 0
+
+    def fake_post_sse(_path: str, payload: dict[str, object], extra_headers=None, catalog_key=None):
+        nonlocal call_count
+        del extra_headers, catalog_key
+        seen_payloads.append(deepcopy(payload))
+        call_count += 1
+        if call_count == 1:
+            yield {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_completed_only",
+                    "object": "response",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "from completed output"}],
+                        }
+                    ],
+                },
+            }
+            return
+        yield {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_continued",
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "continued ok"}],
+                    }
+                ],
+            },
+        }
+
+    def fake_post_json(_path: str, payload: dict[str, object], extra_headers=None, catalog_key=None):
+        del extra_headers, catalog_key
+        seen_payloads.append(deepcopy(payload))
+        return {
+            "output": [
+                {"type": "additional_tools", "role": "developer", "tools": []},
+                {"type": "reasoning", "id": "rs_c1", "summary": [{"type": "summary_text", "text": "kept"}]},
+                {"type": "function_call", "call_id": "call_c1", "name": "lookup", "arguments": "{}"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]},
+            ]
+        }
+
+    monkeypatch.setattr(provider, "_post_sse", fake_post_sse)
+    monkeypatch.setattr(provider, "_post_json", fake_post_json)
+
+    first = provider.create_response(model="gpt-5.5", input="Turn 1")
+    assert first["id"] == "resp_completed_only"
+
+    second = provider.create_response(
+        model="gpt-5.5",
+        input=[],
+        previous_response_id="resp_completed_only",
+    )
+    assert second["id"] == "resp_continued"
+    assert seen_payloads[1]["input"] == [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Turn 1"}]},
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "from completed output"}],
+        },
+    ]
+
+    compacted = provider.compact_responses(
+        model="gpt-5.5",
+        input=[],
+        previous_response_id="resp_continued",
+        reasoning_summary="concise",
+    )
+    assert len(compacted["output"]) == 4
+    assert seen_payloads[-1]["reasoning"]["summary"] == "concise"
+
+
+def test_create_responses_stream_ignores_annotation_added_and_unknown_events(monkeypatch):
+    provider = ChatGPTOAuthProvider()
+    events = [
+        {"type": "", "opaque": "ignored"},
+        {"type": "response.future_telemetry", "opaque": True},
+        {
+            "type": "response.output_text.annotation.added",
+            "annotation": {"type": "url_citation", "url": "https://example.com", "title": "Example"},
+        },
+        {"type": "response.output_text.delta", "delta": "hello"},
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_stream_parity",
+                "object": "response",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "hello"}],
+                    }
+                ],
+            },
+        },
+    ]
+    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: iter(events))
+
+    emitted = list(provider.create_responses_stream(model="gpt-5.5", input="hi"))
+    assert [event["type"] for event in emitted] == [
+        "response.output_text.delta",
+        "response.completed",
+    ]
+
+
+def test_create_response_preserves_subscription_sharing_error(monkeypatch):
+    provider = ChatGPTOAuthProvider()
+    event = {
+        "type": "response.failed",
+        "response": {
+            "status": "failed",
+            "error": {
+                "code": "subscription_sharing_usage_limit_exceeded",
+                "message": "Subscription sharing limit reached",
+            },
+        },
+    }
+    monkeypatch.setattr(provider, "_post_sse", lambda *_args, **_kwargs: iter([event]))
+
+    with pytest.raises(ChatGPTOAuthUpstreamError) as caught:
+        provider.create_response(model="gpt-5.5", input="hi")
+
+    assert caught.value.status == 429
+    assert caught.value.code == "subscription_sharing_usage_limit_exceeded"

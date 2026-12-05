@@ -553,6 +553,40 @@ def test_siwc_unsupported_operations_do_not_touch_catalog_or_transport(siwc_prov
     assert not requests
 
 
+def test_siwc_native_responses_uses_public_stream(siwc_provider):
+    provider, requests = siwc_provider()
+
+    response = provider.create_response(model="synthetic-first", input="Вопрос")
+
+    assert response["id"] == "resp_synthetic"
+    post = next(request for request in requests if request.method == "POST")
+    payload = json.loads(post.content)
+    assert post.url.path == "/v1/responses"
+    assert payload["stream"] is True
+    assert payload["store"] is False
+    assert payload["input"][0]["content"][0]["text"] == "Вопрос"
+
+
+def test_siwc_native_responses_honors_prepared_cancellation(siwc_provider):
+    provider, requests = siwc_provider()
+    prepared = provider._native_responses_payload(model="synthetic-first", input="Вопрос")
+    prepared.cancel.cancel()
+
+    with pytest.raises(OSError, match="cancelled"):
+        list(provider._stream_responses_payload(prepared))
+
+    assert all(request.method != "POST" for request in requests)
+
+
+def test_siwc_native_compact_is_rejected_before_post(siwc_provider):
+    provider, requests = siwc_provider()
+
+    with pytest.raises(ChatGPTOAuthInvalidRequestError, match="responses/compact"):
+        provider.compact_responses(model="synthetic-first", input="Вопрос")
+
+    assert all(request.method != "POST" for request in requests)
+
+
 def test_siwc_refresh_uses_profile_and_refuses_account_change(siwc_provider, monkeypatch):
     def handler(_request):
         return httpx.Response(401, text="synthetic-access")

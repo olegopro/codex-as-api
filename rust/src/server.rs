@@ -20,7 +20,8 @@ use std::time::Duration;
 use tokio::task;
 
 use crate::anthropic_adapter::{
-    anthropic_request_to_internal, anthropic_thinking_controls, format_anthropic_error,
+    anthropic_request_to_internal, anthropic_request_to_internal_for_model,
+    anthropic_thinking_controls, format_anthropic_error,
     internal_response_to_anthropic_with_options, validate_anthropic_cache_controls,
     AnthropicStreamAdapter,
 };
@@ -230,6 +231,25 @@ fn provider_error_response(error: &ProviderError) -> axum::response::Response {
     error_response_with_type(
         status,
         public_error_message(error),
+        provider_error_type(error),
+    )
+    .into_response()
+}
+
+fn image_generation_error_response(error: &ProviderError) -> Response {
+    let ProviderError::UpstreamProtocol(detail) = error else {
+        return provider_error_response(error);
+    };
+    static OPAQUE_VALUE: std::sync::LazyLock<fancy_regex::Regex> =
+        std::sync::LazyLock::new(|| fancy_regex::Regex::new(r"[A-Za-z0-9_-]{32,}").unwrap());
+    let detail: String = OPAQUE_VALUE
+        .replace_all(detail, "[redacted]")
+        .chars()
+        .take(500)
+        .collect();
+    error_response_with_type(
+        StatusCode::BAD_GATEWAY,
+        format!("{}: {detail}", public_error_message(error)),
         provider_error_type(error),
     )
     .into_response()
@@ -556,6 +576,10 @@ const ANTHROPIC_COMPACT_FIELDS: &[&str] = &[
     "tools",
     "tool_choice",
     "stop_sequences",
+    "temperature",
+    "top_p",
+    "top_k",
+    "parallel_tool_calls",
     "thinking",
     "output_config",
     "output_format",
@@ -578,6 +602,52 @@ const ANTHROPIC_COMPACT_FIELDS: &[&str] = &[
     "prompt_cache_key",
     "prompt_cache_options",
     "verbosity",
+];
+
+const OPENAI_RESPONSES_FIELDS: &[&str] = &[
+    "model",
+    "input",
+    "instructions",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "stream",
+    "store",
+    "user",
+    "include",
+    "reasoning",
+    "reasoning_effort",
+    "previous_response_id",
+    "service_tier",
+    "text",
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "verbosity",
+    "client_metadata",
+    "codex_metadata",
+    "responses_lite",
+    "safety_identifier",
+    "subagent",
+    "memgen_request",
+    "multi_agent",
+    "programmatic_tool_calling",
+];
+
+const OPENAI_RESPONSES_COMPACT_FIELDS: &[&str] = &[
+    "model",
+    "input",
+    "instructions",
+    "tools",
+    "parallel_tool_calls",
+    "reasoning",
+    "reasoning_effort",
+    "previous_response_id",
+    "service_tier",
+    "text",
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "verbosity",
+    "responses_lite",
 ];
 
 fn positive_js_safe_integer(value: &Value) -> Option<i64> {
@@ -705,6 +775,20 @@ fn openai_stream_error_event(error: &ProviderError) -> Event {
     )
 }
 
+fn responses_stream_error_event(error: &ProviderError) -> Event {
+    Event::default().event("error").data(
+        json!({
+            "type": "error",
+            "error": {
+                "message": public_error_message(error),
+                "type": provider_error_type(error),
+                "code": provider_error_type(error),
+            }
+        })
+        .to_string(),
+    )
+}
+
 struct DownstreamEventReceiver {
     receiver: tokio::sync::mpsc::Receiver<Event>,
     cancellation: Arc<AtomicBool>,
@@ -744,6 +828,7 @@ struct OpenAiStreamState {
     created: i64,
     model: String,
     tool_call_index: usize,
+    include_usage: bool,
     finished: bool,
 }
 
@@ -894,17 +979,19 @@ impl OpenAiStreamState {
                     finish_reason,
                     Some(response_id),
                 ))?];
-                if let Some(usage_value) = event.get("usage").filter(|usage| !usage.is_null()) {
-                    let usage = parse_usage(usage_value)?;
-                    chunks.push(openai_sse_json(&json!({
-                        "id": self.request_id,
-                        "response_id": response_id,
-                        "object": "chat.completion.chunk",
-                        "created": self.created,
-                        "model": self.model,
-                        "choices": [],
-                        "usage": openai_usage_value(&usage),
-                    }))?);
+                if self.include_usage {
+                    if let Some(usage_value) = event.get("usage").filter(|usage| !usage.is_null()) {
+                        let usage = parse_usage(usage_value)?;
+                        chunks.push(openai_sse_json(&json!({
+                            "id": self.request_id,
+                            "response_id": response_id,
+                            "object": "chat.completion.chunk",
+                            "created": self.created,
+                            "model": self.model,
+                            "choices": [],
+                            "usage": openai_usage_value(&usage),
+                        }))?);
+                    }
                 }
                 chunks
             }
@@ -966,7 +1053,7 @@ async fn management_guard(
     next: Next,
 ) -> Response {
     let headers = request.headers();
-    let error = if key.as_deref().is_none_or(|k| k.is_empty()) {
+    let error = if key.as_deref().is_none_or(|k| k.trim().is_empty()) {
         Some((StatusCode::SERVICE_UNAVAILABLE, "management_disabled"))
     } else {
         let supplied = headers
@@ -1075,7 +1162,7 @@ async fn login_start(
 ) -> Response {
     let body = match body {
         Ok(body) => body,
-        Err(rejection) => return management_error(rejection.status(), "invalid_request"),
+        Err(_rejection) => return management_error(StatusCode::BAD_REQUEST, "invalid_request"),
     };
     let method = match parse_login_request(&body) {
         Ok(method) => method,
@@ -1176,7 +1263,7 @@ fn management_router(
         .route("/auth/login", post(login_start))
         .route("/auth/login/{id}", get(login_get).delete(login_cancel))
         .route("/auth/status", get(login_status))
-        .layer(DefaultBodyLimit::max(1024))
+        .layer(DefaultBodyLimit::max(4096))
         .with_state(ManagementState {
             _shutdown: Arc::new(ManagementShutdown(login.clone())),
             login,
@@ -1197,6 +1284,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/responses", post(openai_responses))
+        .route("/v1/responses/compact", post(openai_responses_compact))
         .route("/v1/images/generations", post(images_generations))
         .route("/v1/inspect", post(inspect))
         .route("/v1/compact", post(compact))
@@ -1687,19 +1776,62 @@ fn parse_tools(raw: &Option<Vec<Value>>) -> Result<Option<Vec<ToolSchema>>, Prov
     })
 }
 
-fn reject_unsupported_openai_controls(req: &ChatCompletionRequest) -> Result<(), ProviderError> {
+fn reject_unsupported_openai_controls(req: &ChatCompletionRequest) -> Result<bool, ProviderError> {
+    if let Some(stop) = req.stop.as_ref().filter(|value| !value.is_null()) {
+        if !stop.as_array().is_some_and(Vec::is_empty) {
+            return Err(ProviderError::InvalidRequest(
+                "stop is not supported by the Codex OAuth HTTP transport".to_string(),
+            ));
+        }
+    }
+    if let Some(user) = req.user.as_deref() {
+        if user.trim().is_empty() {
+            return Err(ProviderError::InvalidRequest(
+                "user must be a non-empty string when provided".to_string(),
+            ));
+        }
+    }
+    if let Some(store) = req.store.as_ref().filter(|value| !value.is_null()) {
+        match store {
+            Value::Bool(false) => {}
+            Value::Bool(true) => {
+                return Err(ProviderError::InvalidRequest(
+                    "store is not supported by the Codex OAuth HTTP transport".to_string(),
+                ));
+            }
+            _ => {
+                return Err(ProviderError::InvalidRequest(
+                    "store must be a boolean when provided".to_string(),
+                ));
+            }
+        }
+    }
+    let mut include_usage = true;
+    if let Some(stream_options) = req.stream_options.as_ref().filter(|value| !value.is_null()) {
+        if req.stream != Some(true) {
+            return Err(ProviderError::InvalidRequest(
+                "stream_options requires stream=true".to_string(),
+            ));
+        }
+        let obj = stream_options.as_object().ok_or_else(|| {
+            ProviderError::InvalidRequest("stream_options must be an object".to_string())
+        })?;
+        reject_unknown_object_fields(obj, "stream_options", &["include_usage"])?;
+        if let Some(val) = obj.get("include_usage").filter(|v| !v.is_null()) {
+            include_usage = val.as_bool().ok_or_else(|| {
+                ProviderError::InvalidRequest(
+                    "stream_options.include_usage must be a boolean".to_string(),
+                )
+            })?;
+        }
+    }
     for (name, present) in [
         ("temperature", req.temperature.is_some()),
         ("max_tokens", req.max_tokens.is_some()),
         ("max_completion_tokens", req.max_completion_tokens.is_some()),
-        (
-            "stop",
-            req.stop.as_ref().is_some_and(|value| !value.is_null()),
-        ),
         ("top_p", req.top_p.is_some()),
         ("frequency_penalty", req.frequency_penalty.is_some()),
         ("presence_penalty", req.presence_penalty.is_some()),
-        ("user", req.user.is_some()),
         ("n", req.n.as_ref().is_some_and(|value| !value.is_null())),
         (
             "logprobs",
@@ -1728,12 +1860,6 @@ fn reject_unsupported_openai_controls(req: &ChatCompletionRequest) -> Result<(),
                 .is_some_and(|value| !value.is_null()),
         ),
         (
-            "stream_options",
-            req.stream_options
-                .as_ref()
-                .is_some_and(|value| !value.is_null()),
-        ),
-        (
             "modalities",
             req.modalities
                 .as_ref()
@@ -1742,10 +1868,6 @@ fn reject_unsupported_openai_controls(req: &ChatCompletionRequest) -> Result<(),
         (
             "audio",
             req.audio.as_ref().is_some_and(|value| !value.is_null()),
-        ),
-        (
-            "store",
-            req.store.as_ref().is_some_and(|value| !value.is_null()),
         ),
         (
             "metadata",
@@ -1786,7 +1908,7 @@ fn reject_unsupported_openai_controls(req: &ChatCompletionRequest) -> Result<(),
             )));
         }
     }
-    Ok(())
+    Ok(include_usage)
 }
 
 fn parse_openai_tool_choice(value: Option<&Value>) -> Result<Option<Value>, ProviderError> {
@@ -1842,17 +1964,46 @@ fn parse_openai_tool_choice(value: Option<&Value>) -> Result<Option<Value>, Prov
 }
 
 fn reject_unsupported_anthropic_controls(body: &Value) -> Result<(), ProviderError> {
-    for field in [
-        "temperature",
-        "top_p",
-        "top_k",
-        "stop_sequences",
-        "parallel_tool_calls",
-    ] {
+    for field in ["temperature", "top_p", "top_k", "parallel_tool_calls"] {
         if body.get(field).is_some() {
             return Err(ProviderError::InvalidRequest(format!(
                 "{field} is not supported by the Codex OAuth HTTP transport"
             )));
+        }
+    }
+    if let Some(stop_sequences) = body.get("stop_sequences") {
+        if !stop_sequences.as_array().is_some_and(Vec::is_empty) {
+            return Err(ProviderError::InvalidRequest(
+                "stop_sequences is not supported by the Codex OAuth HTTP transport".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_anthropic_sampling_and_parallel_controls(body: &Value) -> Result<(), ProviderError> {
+    if body.get("parallel_tool_calls").is_some() {
+        return Err(ProviderError::InvalidRequest(
+            "parallel_tool_calls is not supported by the Codex OAuth HTTP transport".to_string(),
+        ));
+    }
+    for field in ["temperature", "top_p"] {
+        if let Some(val) = body.get(field) {
+            if !val
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+            {
+                return Err(ProviderError::InvalidRequest(format!(
+                    "{field} must be a number between 0 and 1"
+                )));
+            }
+        }
+    }
+    if let Some(val) = body.get("top_k") {
+        if positive_js_safe_integer(val).is_none() {
+            return Err(ProviderError::InvalidRequest(
+                "top_k must be a positive integer when provided".to_string(),
+            ));
         }
     }
     Ok(())
@@ -2183,19 +2334,49 @@ fn validate_anthropic_metadata(body: &Value) -> Result<(), ProviderError> {
             "metadata must be an object when provided".to_string(),
         ));
     };
-    if let Some(field) = object.keys().find(|field| field.as_str() != "user_id") {
-        return Err(ProviderError::InvalidRequest(format!(
-            "metadata.{field} is not supported"
-        )));
-    }
-    if let Some(user_id) = object.get("user_id") {
-        if !user_id.is_null() && !user_id.is_string() {
-            return Err(ProviderError::InvalidRequest(
-                "metadata.user_id must be a string when provided".to_string(),
-            ));
+    for (field, value) in object {
+        if !value.is_null() && !value.is_string() {
+            return Err(ProviderError::InvalidRequest(format!(
+                "metadata.{field} must be a string when provided"
+            )));
         }
     }
     Ok(())
+}
+
+fn extract_responses_reasoning_summary(
+    reasoning: Option<Value>,
+) -> Result<(Option<Value>, Option<String>), ProviderError> {
+    let Some(reasoning_val) = reasoning else {
+        return Ok((None, None));
+    };
+    let Some(object) = reasoning_val.as_object() else {
+        return Ok((Some(reasoning_val), None));
+    };
+    if !object.contains_key("summary") {
+        return Ok((Some(reasoning_val), None));
+    }
+    let mut cleaned = object.clone();
+    let summary_val = cleaned.remove("summary");
+    let reasoning_summary = match summary_val {
+        None | Some(Value::Null) => None,
+        Some(Value::String(summary))
+            if matches!(summary.as_str(), "auto" | "concise" | "detailed" | "none") =>
+        {
+            Some(summary)
+        }
+        Some(_) => {
+            return Err(ProviderError::InvalidRequest(
+                "reasoning.summary must be one of: auto, concise, detailed, none".to_string(),
+            ));
+        }
+    };
+    let next_reasoning = if cleaned.is_empty() {
+        None
+    } else {
+        Some(Value::Object(cleaned))
+    };
+    Ok((next_reasoning, reasoning_summary))
 }
 
 fn validate_anthropic_context_management(body: &Value) -> Result<(), ProviderError> {
@@ -2414,10 +2595,12 @@ fn messages_from_compact_body(
         || body.get("stop_sequences").is_some()
     {
         let (messages, tools, tool_choice, _stop, reasoning_effort, text, parallel_tool_calls) =
-            anthropic_request_to_internal(body).map_err(ProviderError::InvalidRequest)?;
-        if tool_choice
-            .as_ref()
-            .is_some_and(|choice| choice != &json!("auto"))
+            anthropic_request_to_internal_for_model(body, None)
+                .map_err(ProviderError::InvalidRequest)?;
+        if !force_anthropic
+            && tool_choice
+                .as_ref()
+                .is_some_and(|choice| choice != &json!("auto"))
         {
             return Err(ProviderError::InvalidRequest(
                 "compact supports only Anthropic tool_choice.type=auto".to_string(),
@@ -2530,27 +2713,119 @@ async fn resolve_route_model_typed(
     .map_err(|error| ProviderError::Request(format!("blocking provider task failed: {error}")))?
 }
 
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn anthropic_auto_compact(body: &Value) -> bool {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .and_then(|messages| messages.last())
+        .and_then(|message| message.get("content"))
+        .is_some_and(|content| {
+            content
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("create a detailed summary of the conversation so far")
+        })
+}
+
 async fn resolve_anthropic_route_model(
     state: &AppState,
-    requested: &str,
+    requested: Option<String>,
+    is_compact: bool,
+    messages_body: Option<&Value>,
 ) -> Result<ResolvedModel, ProviderError> {
-    if requested.trim().is_empty() || requested != requested.trim() {
+    if requested
+        .as_deref()
+        .is_some_and(|model| model.is_empty() || model != model.trim())
+    {
         return Err(ProviderError::InvalidRequest(
             "model must be a non-empty string without surrounding whitespace".to_string(),
         ));
     }
+    let compact_override = env_nonempty("CODEX_AS_API_COMPACT_MODEL")
+        .filter(|_| is_compact || messages_body.is_some_and(anthropic_auto_compact));
+    let fallback = env_nonempty("CODEX_AS_API_FALLBACK_ON_UNKNOWN_MODEL").is_some_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if requested.is_none() && compact_override.is_none() && !fallback {
+        return Err(ProviderError::InvalidRequest(
+            "model is required".to_string(),
+        ));
+    }
     let provider = state.provider.clone();
-    let requested = requested.to_string();
     task::spawn_blocking(move || {
+        if let Some(model) = compact_override {
+            return provider.resolve_model(Some(&model));
+        }
+        let Some(requested) = requested else {
+            return provider.configured_or_default_model();
+        };
         if requested.starts_with("claude-") {
-            let snapshot = provider.model_catalog_snapshot()?;
-            provider.configured_or_default_model_from_snapshot(snapshot)
-        } else {
-            provider.resolve_model(Some(&requested))
+            if let Some(model) = env_nonempty("CODEX_AS_API_SUBAGENT_MODEL") {
+                return provider.resolve_model(Some(&model));
+            }
+            return provider.configured_or_default_model();
+        }
+        match provider.resolve_model(Some(&requested)) {
+            Err(ProviderError::ModelNotFound(_)) if fallback => {
+                provider.configured_or_default_model()
+            }
+            resolved => resolved,
         }
     })
     .await
     .map_err(|error| ProviderError::Request(format!("blocking provider task failed: {error}")))?
+}
+
+fn append_anthropic_usage_log(
+    log_path: &str,
+    model: &str,
+    backend_model: &str,
+    usage: &Value,
+    prompt_cache_key: Option<&str>,
+    key_src: &str,
+) {
+    let Some(usage) = usage.as_object() else {
+        return;
+    };
+    let tokens = |field| usage.get(field).and_then(Value::as_u64).unwrap_or(0);
+    let row = json!({
+        "ts": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "port": env_nonempty("CODEX_AS_API_PORT").unwrap_or_else(|| "18080".to_string()),
+        "model": model,
+        "backend_model": backend_model,
+        "input_tokens": tokens("input_tokens"),
+        "output_tokens": tokens("output_tokens"),
+        "cache_read_input_tokens": tokens("cache_read_input_tokens"),
+        "cache_creation_input_tokens": tokens("cache_creation_input_tokens"),
+        "key": prompt_cache_key,
+        "key_src": key_src,
+    });
+    let path = std::path::Path::new(log_path);
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        // Best effort: logging failures must not affect the request.
+        let _ = std::io::Write::write_all(&mut file, format!("{row}\n").as_bytes());
+    }
 }
 
 async fn models(State(state): State<AppState>) -> axum::response::Response {
@@ -2818,7 +3093,7 @@ async fn chat_completions(
         .reject_explicit_null("responses_lite")
         .map_err(|error| provider_error_response(&error))?;
     let responses_lite = request.responses_lite.value.clone();
-    reject_unsupported_openai_controls(&request)
+    let include_usage = reject_unsupported_openai_controls(&request)
         .map_err(|error| provider_error_response(&error))?;
     reject_unsupported_generation_tool_features(
         request.tools.as_deref(),
@@ -2918,6 +3193,7 @@ async fn chat_completions(
             created,
             model: model_id,
             tool_call_index: 0,
+            include_usage,
             finished: false,
         };
         sender
@@ -3125,6 +3401,460 @@ async fn chat_completions(
     }
 }
 
+async fn openai_responses(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Result<axum::response::Response, axum::response::Response> {
+    let body = openai_json(payload)?;
+    reject_unsupported_proxy_extension_presence(&body, false)
+        .map_err(|error| provider_error_response(&error))?;
+    reject_unknown_top_level_fields(&body, OPENAI_RESPONSES_FIELDS)
+        .map_err(|error| provider_error_response(&error))?;
+    reject_explicit_null_fields(
+        &body,
+        &[
+            "input",
+            "model",
+            "parallel_tool_calls",
+            "prompt_cache_key",
+            "safety_identifier",
+            "tool_choice",
+            "tools",
+            "user",
+            "multi_agent",
+            "programmatic_tool_calling",
+        ],
+    )
+    .map_err(|error| provider_error_response(&error))?;
+    if body.get("responses_lite") == Some(&Value::Null) {
+        return Err(provider_error_response(&ProviderError::InvalidRequest(
+            "responses_lite must not be null".to_string(),
+        )));
+    }
+    if let Some(store) = body.get("store").filter(|v| !v.is_null()) {
+        match store {
+            Value::Bool(false) => {}
+            Value::Bool(true) => {
+                return Err(provider_error_response(&ProviderError::InvalidRequest(
+                    "store is not supported by the Codex OAuth HTTP transport".to_string(),
+                )));
+            }
+            _ => {
+                return Err(provider_error_response(&ProviderError::InvalidRequest(
+                    "store must be a boolean when provided".to_string(),
+                )));
+            }
+        }
+    }
+    if let Some(user) = body.get("user") {
+        if user.as_str().is_none_or(|u| u.trim().is_empty()) {
+            return Err(provider_error_response(&ProviderError::InvalidRequest(
+                "user must be a non-empty string when provided".to_string(),
+            )));
+        }
+    }
+    let stream = match body.get("stream") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(val)) => *val,
+        Some(_) => {
+            return Err(provider_error_response(&ProviderError::InvalidRequest(
+                "stream must be a boolean".to_string(),
+            )));
+        }
+    };
+    let parallel_tool_calls = match body.get("parallel_tool_calls") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(val)) => Some(*val),
+        Some(_) => {
+            return Err(provider_error_response(&ProviderError::InvalidRequest(
+                "parallel_tool_calls must be a boolean".to_string(),
+            )));
+        }
+    };
+    let instructions = optional_string_field(&body, "instructions")
+        .map_err(|error| provider_error_response(&error))?;
+    let input = body
+        .get("input")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .ok_or_else(|| {
+            provider_error_response(&ProviderError::InvalidRequest(
+                "input is required".to_string(),
+            ))
+        })?;
+    let raw_tools = match body.get("tools") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(items.clone()),
+        Some(_) => {
+            return Err(provider_error_response(&ProviderError::InvalidRequest(
+                "tools must be an array".to_string(),
+            )));
+        }
+    };
+    reject_unsupported_generation_tool_features(
+        raw_tools.as_deref(),
+        body.get("programmatic_tool_calling"),
+        false,
+    )
+    .map_err(|error| provider_error_response(&error))?;
+    let tool_choice = match body.get("tool_choice").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(s)) => Some(Value::String(s.clone())),
+        Some(Value::Object(obj)) => {
+            if obj.get("type").and_then(Value::as_str) == Some("function")
+                && obj.get("function").is_some()
+            {
+                parse_openai_tool_choice(Some(&Value::Object(obj.clone())))
+                    .map_err(|error| provider_error_response(&error))?
+            } else {
+                Some(Value::Object(obj.clone()))
+            }
+        }
+        Some(_) => {
+            return Err(provider_error_response(&ProviderError::InvalidRequest(
+                "tool_choice must be a string or object".to_string(),
+            )));
+        }
+    };
+    let include = match body.get("include").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                    provider_error_response(&ProviderError::InvalidRequest(
+                        "include must be an array of non-empty strings".to_string(),
+                    ))
+                })?;
+                out.push(s.to_string());
+            }
+            Some(out)
+        }
+        Some(_) => {
+            return Err(provider_error_response(&ProviderError::InvalidRequest(
+                "include must be an array of strings".to_string(),
+            )));
+        }
+    };
+    let body_subagent = optional_string_field(&body, "subagent")
+        .map_err(|error| provider_error_response(&error))?;
+    let header_subagent = optional_header_string(&headers, "x-openai-subagent")
+        .map_err(|error| provider_error_response(&error))?;
+    let subagent = merge_optional_nonempty_string(body_subagent, header_subagent, "subagent")
+        .map_err(|error| provider_error_response(&error))?;
+    let body_memgen = match body.get("memgen_request") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(val)) => Some(*val),
+        Some(_) => {
+            return Err(provider_error_response(&ProviderError::InvalidRequest(
+                "memgen_request must be a boolean".to_string(),
+            )));
+        }
+    };
+    let header_memgen = optional_header_bool(&headers, "x-openai-memgen-request")
+        .map_err(|error| provider_error_response(&error))?;
+    let memgen_request = merge_optional_bool(body_memgen, header_memgen, "memgen_request")
+        .map_err(|error| provider_error_response(&error))?;
+    let previous_response_id = optional_string_field(&body, "previous_response_id")
+        .map_err(|error| provider_error_response(&error))?;
+    let prompt_cache_key = optional_string_field(&body, "prompt_cache_key")
+        .map_err(|error| provider_error_response(&error))?;
+    let service_tier = optional_string_field(&body, "service_tier")
+        .map_err(|error| provider_error_response(&error))?;
+    let text = body.get("text").filter(|v| !v.is_null()).cloned();
+    let client_metadata = match body.get("client_metadata").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::Object(obj)) => {
+            let mut map = HashMap::new();
+            for (k, v) in obj {
+                let s = v.as_str().ok_or_else(|| {
+                    provider_error_response(&ProviderError::InvalidRequest(
+                        "client_metadata values must be strings".to_string(),
+                    ))
+                })?;
+                map.insert(k.clone(), s.to_string());
+            }
+            Some(map)
+        }
+        Some(_) => {
+            return Err(provider_error_response(&ProviderError::InvalidRequest(
+                "client_metadata must be an object".to_string(),
+            )));
+        }
+    };
+    let codex_metadata = match body.get("codex_metadata").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::Bool(val)) => Some(*val),
+        Some(_) => {
+            return Err(provider_error_response(&ProviderError::InvalidRequest(
+                "codex_metadata must be a boolean".to_string(),
+            )));
+        }
+    };
+    let responses_lite = body.get("responses_lite").cloned();
+    let raw_reasoning = body.get("reasoning").filter(|v| !v.is_null()).cloned();
+    let (reasoning, reasoning_summary) = extract_responses_reasoning_summary(raw_reasoning)
+        .map_err(|error| provider_error_response(&error))?;
+    let requested_reasoning_effort = optional_string_field(&body, "reasoning_effort")
+        .map_err(|error| provider_error_response(&error))?;
+    let mut controls = generation_controls(
+        reasoning.clone(),
+        optional_string_field(&body, "safety_identifier")
+            .map_err(|error| provider_error_response(&error))?,
+        body.get("prompt_cache_options")
+            .filter(|v| !v.is_null())
+            .cloned(),
+        optional_string_field(&body, "verbosity")
+            .map_err(|error| provider_error_response(&error))?,
+        body.get("multi_agent"),
+    )
+    .map_err(|error| provider_error_response(&error))?;
+    controls.reasoning_summary = reasoning_summary;
+    let requested_model =
+        optional_string_field(&body, "model").map_err(|error| provider_error_response(&error))?;
+    let resolved = resolve_route_model(&state, requested_model).await?;
+    let reasoning_effort = effective_reasoning_effort_with_options(
+        &state,
+        requested_reasoning_effort.as_deref(),
+        reasoning.as_ref(),
+        &resolved.model,
+    )
+    .map_err(|error| provider_error_response(&error))?;
+
+    let provider = state.provider.clone();
+    let provider_for_prepare = provider.clone();
+    let prepared = task::spawn_blocking(move || {
+        provider_for_prepare.prepare_native_responses_stream(
+            &input,
+            instructions.as_deref(),
+            raw_tools.as_deref(),
+            tool_choice.as_ref(),
+            parallel_tool_calls,
+            reasoning_effort.as_deref(),
+            prompt_cache_key.as_deref(),
+            subagent.as_deref(),
+            memgen_request,
+            previous_response_id.as_deref(),
+            resolved,
+            service_tier.as_deref(),
+            text.as_ref(),
+            client_metadata.as_ref(),
+            codex_metadata,
+            responses_lite.as_ref(),
+            include.as_deref(),
+            &controls,
+        )
+    })
+    .await
+    .map_err(join_error_response)?
+    .map_err(|error| provider_error_response(&error))?;
+
+    if stream {
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let prepared = prepared.cancel_when(cancellation.clone());
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Event>(32);
+        let worker_sender = sender.clone();
+        let worker_cancellation = cancellation.clone();
+        let worker = task::spawn_blocking(move || {
+            provider.stream_prepared_native_responses(prepared, |event| {
+                let event_type = event
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("message");
+                let payload_text = serde_json::to_string(&event).map_err(|error| {
+                    ProviderError::Request(format!("failed to serialize SSE event: {error}"))
+                })?;
+                send_sse_event_with_backpressure(
+                    &worker_sender,
+                    Event::default().event(event_type).data(payload_text),
+                    &worker_cancellation,
+                    "OpenAI Responses SSE client disconnected",
+                )
+            })
+        });
+        tokio::spawn(async move {
+            let error = match worker.await {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
+                Err(error) => Some(ProviderError::Request(format!(
+                    "OpenAI Responses SSE worker failed: {error}"
+                ))),
+            };
+            if let Some(error) = error {
+                let _ = sender.send(responses_stream_error_event(&error)).await;
+            }
+        });
+        let event_stream = stream::unfold(
+            DownstreamEventReceiver {
+                receiver,
+                cancellation,
+            },
+            |mut downstream| async move {
+                downstream
+                    .receiver
+                    .recv()
+                    .await
+                    .map(|event| (Ok::<Event, std::convert::Infallible>(event), downstream))
+            },
+        );
+        Ok(Sse::new(event_stream).into_response())
+    } else {
+        let result = task::spawn_blocking(move || provider.create_native_response(prepared))
+            .await
+            .map_err(join_error_response)?
+            .map_err(|error| provider_error_response(&error))?;
+        Ok(Json(result).into_response())
+    }
+}
+
+async fn openai_responses_compact(
+    State(state): State<AppState>,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Result<Json<Value>, axum::response::Response> {
+    let body = openai_json(payload)?;
+    reject_unsupported_proxy_extension_presence(&body, false)
+        .map_err(|error| provider_error_response(&error))?;
+    reject_unknown_top_level_fields(&body, OPENAI_RESPONSES_COMPACT_FIELDS)
+        .map_err(|error| provider_error_response(&error))?;
+    reject_explicit_null_fields(
+        &body,
+        &[
+            "input",
+            "model",
+            "parallel_tool_calls",
+            "prompt_cache_key",
+            "tools",
+        ],
+    )
+    .map_err(|error| provider_error_response(&error))?;
+    if body.get("responses_lite") == Some(&Value::Null) {
+        return Err(provider_error_response(&ProviderError::InvalidRequest(
+            "responses_lite must not be null".to_string(),
+        )));
+    }
+    let input = body
+        .get("input")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .ok_or_else(|| {
+            provider_error_response(&ProviderError::InvalidRequest(
+                "input is required".to_string(),
+            ))
+        })?;
+    let instructions = optional_string_field(&body, "instructions")
+        .map_err(|error| provider_error_response(&error))?;
+    let raw_tools = match body.get("tools") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(items.clone()),
+        Some(_) => {
+            return Err(provider_error_response(&ProviderError::InvalidRequest(
+                "tools must be an array".to_string(),
+            )));
+        }
+    };
+    let parallel_tool_calls = match body.get("parallel_tool_calls") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(val)) => Some(*val),
+        Some(_) => {
+            return Err(provider_error_response(&ProviderError::InvalidRequest(
+                "parallel_tool_calls must be a boolean".to_string(),
+            )));
+        }
+    };
+    let raw_reasoning = body.get("reasoning").filter(|v| !v.is_null()).cloned();
+    let (cleaned_reasoning, reasoning_summary) = extract_responses_reasoning_summary(raw_reasoning)
+        .map_err(|error| provider_error_response(&error))?;
+    let nested_reasoning_effort = match cleaned_reasoning {
+        None => None,
+        Some(Value::Object(reasoning)) => {
+            if reasoning.contains_key("mode") || reasoning.contains_key("context") {
+                return Err(provider_error_response(&ProviderError::InvalidRequest(
+                    "reasoning.mode and reasoning.context are not supported by compact".to_string(),
+                )));
+            }
+            if reasoning.keys().any(|key| key != "effort") {
+                return Err(provider_error_response(&ProviderError::InvalidRequest(
+                    "compact reasoning supports only effort".to_string(),
+                )));
+            }
+            match reasoning.get("effort") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+                Some(_) => {
+                    return Err(provider_error_response(&ProviderError::InvalidRequest(
+                        "reasoning.effort must be a non-empty string when provided".to_string(),
+                    )));
+                }
+            }
+        }
+        Some(_) => {
+            return Err(provider_error_response(&ProviderError::InvalidRequest(
+                "reasoning must be an object".to_string(),
+            )));
+        }
+    };
+    let top_level_reasoning_effort = optional_string_field(&body, "reasoning_effort")
+        .map_err(|error| provider_error_response(&error))?;
+    if top_level_reasoning_effort.is_some()
+        && nested_reasoning_effort.is_some()
+        && top_level_reasoning_effort != nested_reasoning_effort
+    {
+        return Err(provider_error_response(&ProviderError::InvalidRequest(
+            "reasoning effort fields conflict in compact request".to_string(),
+        )));
+    }
+    let requested_reasoning_effort = top_level_reasoning_effort.or(nested_reasoning_effort);
+    let responses_lite = body.get("responses_lite").cloned();
+    let previous_response_id = optional_string_field(&body, "previous_response_id")
+        .map_err(|error| provider_error_response(&error))?;
+    let compact_controls = CompactControls {
+        previous_response_id,
+        prompt_cache_key: optional_string_field(&body, "prompt_cache_key")
+            .map_err(|error| provider_error_response(&error))?,
+        prompt_cache_options: body
+            .get("prompt_cache_options")
+            .filter(|v| !v.is_null())
+            .cloned(),
+        service_tier: optional_string_field(&body, "service_tier")
+            .map_err(|error| provider_error_response(&error))?,
+        text: body.get("text").filter(|v| !v.is_null()).cloned(),
+        verbosity: optional_string_field(&body, "verbosity")
+            .map_err(|error| provider_error_response(&error))?,
+        reasoning_summary,
+        allow_disabled_reasoning_fallback: false,
+    };
+    let requested_model =
+        optional_string_field(&body, "model").map_err(|error| provider_error_response(&error))?;
+    let resolved = resolve_route_model(&state, requested_model).await?;
+    let reasoning_effort = effective_reasoning_effort_with_fallback(
+        &state,
+        requested_reasoning_effort.as_deref(),
+        None,
+        &resolved.model,
+        false,
+    )
+    .map_err(|error| provider_error_response(&error))?;
+    let provider = state.provider.clone();
+    let result = task::spawn_blocking(move || {
+        provider.compact_native_responses(
+            &input,
+            instructions.as_deref(),
+            raw_tools.as_deref(),
+            parallel_tool_calls,
+            reasoning_effort.as_deref(),
+            resolved,
+            responses_lite.as_ref(),
+            &compact_controls,
+        )
+    })
+    .await
+    .map_err(join_error_response)?
+    .map_err(|error| provider_error_response(&error))?;
+
+    Ok(Json(result))
+}
+
 async fn images_generations(
     State(state): State<AppState>,
     payload: Result<Json<Value>, JsonRejection>,
@@ -3158,12 +3888,25 @@ async fn images_generations(
         ("response_format", request.response_format.is_some()),
         ("stream", request.stream.is_some()),
         ("style", request.style.is_some()),
-        ("user", request.user.is_some()),
     ] {
         if present {
             return Err(provider_error_response(&ProviderError::InvalidRequest(
                 format!("{name} is not supported by the Codex OAuth HTTP transport"),
             )));
+        }
+    }
+    if let Some(user_val) = request.user.as_ref() {
+        if !user_val.is_null() {
+            let Some(user) = user_val.as_str() else {
+                return Err(provider_error_response(&ProviderError::InvalidRequest(
+                    "user must be a non-empty string when provided".to_string(),
+                )));
+            };
+            if user.trim().is_empty() {
+                return Err(provider_error_response(&ProviderError::InvalidRequest(
+                    "user must be a non-empty string when provided".to_string(),
+                )));
+            }
         }
     }
     if request.prompt.trim().is_empty() {
@@ -3195,13 +3938,17 @@ async fn images_generations(
     )
     .map_err(|error| provider_error_response(&error))?;
     let resolved = resolve_route_model(&state, request.model.clone()).await?;
-    let reasoning_effort = effective_reasoning_effort_with_options(
-        &state,
-        request.reasoning_effort.as_deref(),
-        request.reasoning.as_ref(),
-        &resolved.model,
-    )
-    .map_err(|error| provider_error_response(&error))?;
+    let reasoning_effort = if request.reasoning_effort.is_some() || request.reasoning.is_some() {
+        effective_reasoning_effort_with_options(
+            &state,
+            request.reasoning_effort.as_deref(),
+            request.reasoning.as_ref(),
+            &resolved.model,
+        )
+        .map_err(|error| provider_error_response(&error))?
+    } else {
+        None
+    };
     let provider = state.provider.clone();
     let responses_lite = request.responses_lite.value.clone();
 
@@ -3219,12 +3966,12 @@ async fn images_generations(
     .await
     .map_err(join_error_response)?;
 
-    let images = result.map_err(|error| provider_error_response(&error))?;
+    let images = result.map_err(|error| image_generation_error_response(&error))?;
 
     let mut data = Vec::with_capacity(images.len());
     for image in &images {
         let result_url = image.get("result").and_then(Value::as_str).ok_or_else(|| {
-            provider_error_response(&ProviderError::UpstreamProtocol(
+            image_generation_error_response(&ProviderError::UpstreamProtocol(
                 "image generation output requires a string result".to_string(),
             ))
         })?;
@@ -3370,27 +4117,18 @@ async fn compact(
     .map_err(|error| respond(&error))?;
     if force_anthropic {
         reject_explicit_null_anthropic_fields(&body).map_err(|error| respond(&error))?;
-        if body
-            .get("max_tokens")
-            .and_then(positive_js_safe_integer)
-            .is_none()
-        {
-            return Err(respond(&ProviderError::InvalidRequest(
-                "max_tokens must be a positive integer".to_string(),
-            )));
+        validate_anthropic_sampling_and_parallel_controls(&body)
+            .map_err(|error| respond(&error))?;
+        if let Some(value) = body.get("max_tokens") {
+            if positive_js_safe_integer(value).is_none() {
+                return Err(respond(&ProviderError::InvalidRequest(
+                    "max_tokens must be a positive integer".to_string(),
+                )));
+            }
         }
         validate_anthropic_compatibility_scope(&body, &headers).map_err(|error| respond(&error))?;
         validate_anthropic_metadata(&body).map_err(|error| respond(&error))?;
         validate_anthropic_context_management(&body).map_err(|error| respond(&error))?;
-        if body
-            .get("stop_sequences")
-            .is_some_and(|value| !value.is_null())
-        {
-            return Err(respond(&ProviderError::InvalidRequest(
-                "stop_sequences is not supported by the private Codex OAuth compact transport"
-                    .to_string(),
-            )));
-        }
     }
     reject_unsupported_tool_features(&body, force_anthropic).map_err(|error| respond(&error))?;
     for field in ["safety_identifier", "include", "prompt_cache_retention"] {
@@ -3441,7 +4179,7 @@ async fn compact(
         );
         return Err(respond(&error));
     }
-    let (messages, tools, converted_reasoning_effort, converted_text, parallel_tool_calls) =
+    let (messages, tools, converted_reasoning_effort, converted_text, _parallel_tool_calls) =
         messages_from_compact_body(&body, force_anthropic).map_err(|error| respond(&error))?;
     let compact_thinking_controls = if force_anthropic
         || body.get("system").is_some()
@@ -3456,13 +4194,6 @@ async fn compact(
     } else {
         None
     };
-    if force_anthropic && parallel_tool_calls == Some(true) {
-        let error = ProviderError::InvalidRequest(
-            "tool_choice.disable_parallel_tool_use=false cannot be represented by the compact endpoint"
-                .to_string(),
-        );
-        return Err(respond(&error));
-    }
     let top_level_reasoning_effort = match body.get("reasoning_effort") {
         None | Some(Value::Null) => None,
         Some(Value::String(value)) if !value.is_empty() && value == value.trim() => {
@@ -3538,12 +4269,7 @@ async fn compact(
     };
     let requested_model = optional_string_field(&body, "model").map_err(|error| respond(&error))?;
     let resolved = if force_anthropic {
-        let model = requested_model.as_deref().ok_or_else(|| {
-            respond(&ProviderError::InvalidRequest(
-                "model is required".to_string(),
-            ))
-        })?;
-        resolve_anthropic_route_model(&state, model)
+        resolve_anthropic_route_model(&state, requested_model, true, None)
             .await
             .map_err(|error| respond(&error))?
     } else {
@@ -3593,7 +4319,7 @@ async fn anthropic_count_tokens(
         .map_err(|error| anthropic_provider_error_response(&error))?;
     reject_unknown_top_level_fields(&body, ANTHROPIC_COUNT_FIELDS)
         .map_err(|error| anthropic_provider_error_response(&error))?;
-    reject_unsupported_anthropic_controls(&body)
+    validate_anthropic_sampling_and_parallel_controls(&body)
         .map_err(|error| anthropic_provider_error_response(&error))?;
     if let Some(value) = body.get("max_tokens") {
         if positive_js_safe_integer(value).is_none() {
@@ -3640,16 +4366,9 @@ async fn anthropic_count_tokens(
                 .into_response()
         })?;
     let input_tokens = estimate_input_tokens(&messages, tools.as_deref());
-    let request_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|model| !model.trim().is_empty())
-        .ok_or_else(|| {
-            anthropic_provider_error_response(&ProviderError::InvalidRequest(
-                "model is required".to_string(),
-            ))
-        })?;
-    let resolved = resolve_anthropic_route_model(&state, request_model)
+    let request_model = optional_string_field(&body, "model")
+        .map_err(|error| anthropic_provider_error_response(&error))?;
+    let resolved = resolve_anthropic_route_model(&state, request_model, false, None)
         .await
         .map_err(|error| anthropic_provider_error_response(&error))?;
     let context_window = context_window_for_model(&state, &resolved.model)
@@ -3672,7 +4391,12 @@ async fn anthropic_messages(
     headers: HeaderMap,
     payload: Result<Json<Value>, JsonRejection>,
 ) -> Result<axum::response::Response, axum::response::Response> {
-    let body = anthropic_json(payload)?;
+    let mut body = anthropic_json(payload)?;
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("temperature");
+        obj.remove("top_p");
+        obj.remove("top_k");
+    }
     reject_unsupported_proxy_extension_presence(&body, true)
         .map_err(|error| anthropic_provider_error_response(&error))?;
     reject_explicit_null_anthropic_fields(&body)
@@ -3680,16 +4404,8 @@ async fn anthropic_messages(
     reject_unknown_top_level_fields(&body, ANTHROPIC_MESSAGE_FIELDS)
         .map_err(|error| anthropic_provider_error_response(&error))?;
     let request_id = format!("msg_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
-    let client_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|model| !model.trim().is_empty())
-        .ok_or_else(|| {
-            anthropic_provider_error_response(&ProviderError::InvalidRequest(
-                "model is required".to_string(),
-            ))
-        })?
-        .to_string();
+    let client_model = optional_string_field(&body, "model")
+        .map_err(|error| anthropic_provider_error_response(&error))?;
     let stream = match body.get("stream") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(value)) => *value,
@@ -3757,7 +4473,7 @@ async fn anthropic_messages(
         .map_err(|error| anthropic_provider_error_response(&error))?;
 
     let (messages, tools, tool_choice, stop, converted_reasoning_effort, text, parallel_tool_calls) =
-        anthropic_request_to_internal(&body).map_err(|message| {
+        anthropic_request_to_internal_for_model(&body, None).map_err(|message| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(format_anthropic_error(400, &message)),
@@ -3832,10 +4548,23 @@ async fn anthropic_messages(
     controls.reasoning_summary = thinking_controls.reasoning_summary.map(str::to_string);
     controls.allow_disabled_reasoning_fallback = thinking_controls.disabled && !has_explicit_effort;
 
-    let resolved = resolve_anthropic_route_model(&state, &client_model)
+    let resolved = resolve_anthropic_route_model(&state, client_model.clone(), false, Some(&body))
         .await
         .map_err(|error| anthropic_provider_error_response(&error))?;
     let backend_model = resolved.model.slug.clone();
+    let client_model = client_model.unwrap_or_else(|| backend_model.clone());
+    let usage_log =
+        env_nonempty("CODEX_AS_API_USAGE_LOG").or_else(|| env_nonempty("MAGI_USAGE_LOG"));
+    let key_src = if body
+        .get("prompt_cache_key")
+        .is_some_and(|value| !value.is_null())
+    {
+        "body"
+    } else if prompt_cache_key.is_some() {
+        "cc-session"
+    } else {
+        "none"
+    };
     let reasoning_effort = effective_reasoning_effort_with_fallback(
         &state,
         requested_reasoning_effort.as_deref(),
@@ -3857,6 +4586,7 @@ async fn anthropic_messages(
 
     if stream {
         let provider = state.provider.clone();
+        let log_cache_key = prompt_cache_key.clone();
 
         let prepared = task::spawn_blocking({
             let provider = provider.clone();
@@ -3933,11 +4663,19 @@ async fn anthropic_messages(
                 )?;
             }
 
+            let mut usage = None;
             provider.stream_prepared_chat(prepared, |event| {
                 let chunks = adapter
                     .push(&event)
                     .map_err(ProviderError::UpstreamProtocol)?;
                 for chunk in chunks {
+                    if usage_log.is_some() {
+                        if let Some(data) = chunk.strip_prefix("event: message_delta\ndata: ") {
+                            usage = serde_json::from_str::<Value>(data)
+                                .ok()
+                                .and_then(|mut delta| delta.get_mut("usage").map(Value::take));
+                        }
+                    }
                     send_sse_event_with_backpressure(
                         &worker_sender,
                         anthropic_sse_event(&chunk),
@@ -3946,7 +4684,18 @@ async fn anthropic_messages(
                     )?;
                 }
                 Ok(())
-            })
+            })?;
+            if let (Some(path), Some(usage)) = (usage_log.as_deref(), usage.as_ref()) {
+                append_anthropic_usage_log(
+                    path,
+                    &client_model,
+                    &backend_model_for_stream,
+                    usage,
+                    log_cache_key.as_deref(),
+                    key_src,
+                );
+            }
+            Ok(())
         });
 
         tokio::spawn(async move {
@@ -3988,6 +4737,7 @@ async fn anthropic_messages(
         Ok(Sse::new(event_stream).into_response())
     } else {
         let provider = state.provider.clone();
+        let log_cache_key = prompt_cache_key.clone();
         let result = task::spawn_blocking(move || {
             let tools_ref = tools.as_deref();
             let stop_ref = stop.as_deref();
@@ -4048,6 +4798,19 @@ async fn anthropic_messages(
         .map_err(|message| {
             anthropic_provider_error_response(&ProviderError::UpstreamProtocol(message))
         })?;
+        if let (Some(path), Some(usage)) = (usage_log, out.get("usage").cloned()) {
+            let _ = task::spawn_blocking(move || {
+                append_anthropic_usage_log(
+                    &path,
+                    &client_model,
+                    &backend_model,
+                    &usage,
+                    log_cache_key.as_deref(),
+                    key_src,
+                );
+            })
+            .await;
+        }
         Ok(Json(out).into_response())
     }
 }
@@ -5022,6 +5785,7 @@ mod live_catalog_tests {
         for metadata in [
             json!({}),
             json!({"user_id": "user-123"}),
+            json!({"user_id": "user-123", "extra": "ok", "optional_flag": null}),
             json!({"user_id": null}),
         ] {
             let response = client
@@ -5874,7 +6638,7 @@ mod tests {
         assert_eq!(response.headers()["cache-control"], "no-store");
         for (body, expected) in [
             ("{".to_owned(), StatusCode::BAD_REQUEST),
-            ("x".repeat(1025), StatusCode::PAYLOAD_TOO_LARGE),
+            ("x".repeat(4097), StatusCode::BAD_REQUEST),
         ] {
             let response = client
                 .post(format!("{base}/auth/login"))
@@ -5977,15 +6741,18 @@ mod tests {
             (format!("http://{address}"), task)
         }
         let client = reqwest::Client::new();
-        let (base, task) = start(None).await;
-        let response = client
-            .get(format!("{base}/auth/status"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.headers()["cache-control"], "no-store");
-        task.abort();
+        for disabled_key in [None, Some(String::new()), Some("   ".to_owned())] {
+            let (base, task) = start(disabled_key).await;
+            let response = client
+                .get(format!("{base}/auth/status"))
+                .bearer_auth("   ")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            task.abort();
+        }
         let (base, task) = start(Some("admin-secret".to_owned())).await;
         for (bearer, origin, expected) in [
             (None, None, StatusCode::UNAUTHORIZED),
@@ -6227,6 +6994,7 @@ mod tests {
             created: 0,
             model: "gpt-5.5".to_string(),
             tool_call_index: 0,
+            include_usage: false,
             finished: false,
         };
         assert!(matches!(
@@ -8677,8 +9445,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn anthropic_routes_reject_hosted_web_search_before_provider_work() {
-        let (upstream_url, recording, upstream_handle) = start_recording_upstream().await;
+    async fn anthropic_routes_accept_hosted_web_search_with_classic_responses() {
+        let (upstream_url, _recording, upstream_handle) = start_recording_upstream().await;
         let (api_url, auth_path, api_handle) = start_api_server(
             &upstream_url,
             "gpt-5.6-sol",
@@ -8686,53 +9454,52 @@ mod tests {
         )
         .await;
 
-        for responses_lite in ["auto", "on", "off"] {
-            for route in [
-                "/v1/messages",
-                "/v1/messages/count_tokens",
-                "/v1/messages/compact",
-            ] {
-                let mut body = json!({
-                    "model": "claude-sonnet-4-5",
-                    "system": "Use the available tools.",
-                    "messages": [{"role": "user", "content": "Search the web."}],
-                    "tools": [{"type": "web_search_20250305", "name": "web_search"}],
-                    "max_tokens": 100
-                });
-                if route == "/v1/messages" {
-                    body["stream"] = json!(true);
-                    body["responses_lite"] = json!(responses_lite);
-                } else if route == "/v1/messages/compact" {
-                    body["responses_lite"] = json!(responses_lite);
-                }
-                let response = reqwest::Client::new()
-                    .post(format!("{api_url}{route}"))
-                    .header("x-claude-code-session-id", "test-session")
-                    .json(&body)
-                    .send()
-                    .await
-                    .unwrap();
-
-                assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
-                assert_eq!(
-                    response
-                        .headers()
-                        .get(CONTENT_TYPE)
-                        .unwrap()
-                        .to_str()
-                        .unwrap(),
-                    "application/json"
-                );
-                let body: Value = response.json().await.unwrap();
-                assert_eq!(body["type"], json!("error"));
-                assert_eq!(body["error"]["type"], json!("invalid_request_error"));
-                assert!(body["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("cannot be represented losslessly"));
+        for route in [
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+            "/v1/messages/compact",
+        ] {
+            let mut body = json!({
+                "model": "claude-sonnet-4-5",
+                "system": "Use the available tools.",
+                "messages": [{"role": "user", "content": "Search the web."}],
+                "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+                "max_tokens": 100
+            });
+            if route == "/v1/messages" {
+                body["stream"] = json!(true);
+                body["responses_lite"] = json!("off");
+            } else if route == "/v1/messages/compact" {
+                body["responses_lite"] = json!("off");
             }
+            let response = reqwest::Client::new()
+                .post(format!("{api_url}{route}"))
+                .header("x-claude-code-session-id", "test-session")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
         }
-        assert!(recording.requests().is_empty());
+
+        // Explicit responses_lite="on" still rejects hosted web_search tools.
+        let lite_response = reqwest::Client::new()
+            .post(format!("{api_url}/v1/messages"))
+            .header("x-claude-code-session-id", "test-session")
+            .json(&json!({
+                "model": "claude-sonnet-4-5",
+                "system": "Use the available tools.",
+                "messages": [{"role": "user", "content": "Search the web."}],
+                "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+                "max_tokens": 100,
+                "stream": true,
+                "responses_lite": "on"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lite_response.status(), reqwest::StatusCode::BAD_REQUEST);
 
         api_handle.abort();
         upstream_handle.abort();
@@ -9599,7 +10366,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn messages_compact_rejects_stop_sequences_and_non_auto_tool_choices_before_upstream() {
+    async fn messages_compact_accepts_stop_sequences_and_non_auto_tool_choices() {
         let (upstream_url, recording, upstream_handle) = start_recording_upstream().await;
         let (api_url, auth_path, api_handle) = start_api_server(
             &upstream_url,
@@ -9609,11 +10376,12 @@ mod tests {
         .await;
         let client = reqwest::Client::new();
 
-        for unsupported in [
+        for control in [
             json!({"stop_sequences": ["stop"]}),
             json!({"tool_choice": {"type": "any"}}),
             json!({"tool_choice": {"type": "tool", "name": "lookup"}}),
             json!({"tool_choice": {"type": "none"}}),
+            json!({"temperature": 0.2, "top_p": 0.9, "top_k": 5}),
         ] {
             let mut body = json!({
                 "model": "gpt-5.5",
@@ -9622,16 +10390,16 @@ mod tests {
             });
             body.as_object_mut()
                 .unwrap()
-                .extend(unsupported.as_object().unwrap().clone());
+                .extend(control.as_object().unwrap().clone());
             let response = client
                 .post(format!("{api_url}/v1/messages/compact"))
                 .json(&body)
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
         }
-        assert!(recording.requests().is_empty());
+        assert_eq!(recording.requests().len(), 5);
 
         api_handle.abort();
         upstream_handle.abort();
@@ -9639,7 +10407,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn messages_compact_requires_a_positive_safe_integral_max_tokens_before_upstream() {
+    async fn messages_compact_validates_max_tokens_when_provided_before_upstream() {
         let (upstream_url, recording, upstream_handle) = start_recording_upstream().await;
         let (api_url, auth_path, api_handle) = start_api_server(
             &upstream_url,
@@ -9650,22 +10418,19 @@ mod tests {
         let client = reqwest::Client::new();
 
         for value in [
-            None,
-            Some(Value::Null),
-            Some(json!(0)),
-            Some(json!(-1)),
-            Some(json!(1.5)),
-            Some(json!(9_007_199_254_740_992_i64)),
+            Value::Null,
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(9_007_199_254_740_992_i64),
         ] {
             let mut body = json!({
                 "model": "gpt-5.5",
                 "messages": [{"role": "user", "content": "History"}]
             });
-            if let Some(value) = value {
-                body.as_object_mut()
-                    .unwrap()
-                    .insert("max_tokens".to_string(), value);
-            }
+            body.as_object_mut()
+                .unwrap()
+                .insert("max_tokens".to_string(), value);
             let response = client
                 .post(format!("{api_url}/v1/messages/compact"))
                 .json(&body)
@@ -9675,6 +10440,18 @@ mod tests {
             assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
         }
         assert!(recording.requests().is_empty());
+
+        let omitted_response = client
+            .post(format!("{api_url}/v1/messages/compact"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "messages": [{"role": "user", "content": "History"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(omitted_response.status(), reqwest::StatusCode::OK);
+        assert_eq!(recording.requests().len(), 1);
 
         api_handle.abort();
         upstream_handle.abort();
@@ -11729,6 +12506,328 @@ mod tests {
         let msg_err: Value = msg_res.json().await.unwrap();
         assert_eq!(msg_err["error"]["type"], "api_error");
         assert!(recording.requests().is_empty());
+
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn openai_responses_and_responses_compact_endpoints_route_to_upstream() {
+        let (upstream_url, recording, upstream_handle) = start_recording_upstream().await;
+        let (api_url, auth_path, api_handle) = start_api_server(
+            &upstream_url,
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        let nonstream_res = client
+            .post(format!("{api_url}/v1/responses"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "instructions": "Be concise",
+                "input": "Hello Responses",
+                "store": false,
+                "user": "user-123"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(nonstream_res.status(), reqwest::StatusCode::OK);
+        let nonstream_json: Value = nonstream_res.json().await.unwrap();
+        assert_eq!(nonstream_json["object"], "response");
+        assert_eq!(nonstream_json["output_text"], "recorded");
+
+        let stream_res = client
+            .post(format!("{api_url}/v1/responses"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "input": [{"role": "user", "content": "Stream Responses"}],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stream_res.status(), reqwest::StatusCode::OK);
+        let stream_text = stream_res.text().await.unwrap();
+        assert!(stream_text.contains("event: response.completed"));
+        assert!(stream_text.contains("\"object\":\"response\""));
+
+        let compact_res = client
+            .post(format!("{api_url}/v1/responses/compact"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "instructions": "System instructions",
+                "input": [{"role": "user", "content": "History item"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(compact_res.status(), reqwest::StatusCode::OK);
+        let compact_json: Value = compact_res.json().await.unwrap();
+        assert_eq!(compact_json["object"], "response.compaction");
+        assert!(compact_json["output"].is_array());
+        assert_eq!(recording.requests().len(), 3);
+
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn openai_responses_parity_summary_compact_chain_stream_error_and_metadata() {
+        let (upstream_url, recording, upstream_handle) = start_recording_upstream().await;
+        let (api_url, auth_path, api_handle) = start_api_server(
+            &upstream_url,
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let client = reqwest::Client::new();
+
+        let first = client
+            .post(format!("{api_url}/v1/responses"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "input": "Turn 1",
+                "reasoning": {"summary": "concise"},
+                "tools": [{"type": "web_search_preview_2025_03_11"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), reqwest::StatusCode::OK);
+        let first_json: Value = first.json().await.unwrap();
+        let first_id = first_json["id"].as_str().unwrap().to_string();
+
+        let continued = client
+            .post(format!("{api_url}/v1/responses"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "input": [],
+                "previous_response_id": first_id,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(continued.status(), reqwest::StatusCode::OK);
+
+        let compact = client
+            .post(format!("{api_url}/v1/responses/compact"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "input": [],
+                "previous_response_id": first_id,
+                "reasoning": {"summary": "detailed"}
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(compact.status(), reqwest::StatusCode::OK);
+        let compact_json: Value = compact.json().await.unwrap();
+        assert_eq!(compact_json["output"].as_array().unwrap().len(), 8);
+
+        recording.set_emit_completed(false);
+        let mid_err = client
+            .post(format!("{api_url}/v1/responses"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "input": "trigger stream error",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mid_err.status(), reqwest::StatusCode::OK);
+        let mid_err_text = mid_err.text().await.unwrap();
+        assert!(mid_err_text.contains("event: error\n"));
+        assert!(mid_err_text.contains("\"type\":\"error\""));
+        assert!(!mid_err_text.contains("data: [DONE]"));
+        recording.set_emit_completed(true);
+
+        let meta_msg = client
+            .post(format!("{api_url}/v1/messages"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "max_tokens": 64,
+                "metadata": {"user_id": "u1", "trace_tag": "ok", "nullable_tag": null},
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(meta_msg.status(), reqwest::StatusCode::OK);
+
+        let recorded = recording.requests();
+        assert_eq!(recorded[0].body["reasoning"]["summary"], json!("concise"));
+        assert_eq!(recorded[0].body["tools"], json!([{"type": "web_search"}]));
+        assert_eq!(recorded[2].body["reasoning"]["summary"], json!("detailed"));
+
+        api_handle.abort();
+        upstream_handle.abort();
+        std::fs::remove_file(auth_path).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn web_search_open_page_and_find_in_page_across_endpoints() {
+        let (upstream_url, recording, upstream_handle) = start_recording_upstream().await;
+        let (api_url, auth_path, api_handle) = start_api_server(
+            &upstream_url,
+            "gpt-5.5",
+            test_codex_config(None, None, None),
+        )
+        .await;
+        let search_item = json!({
+            "type": "web_search_call",
+            "id": "ws_search",
+            "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "codex web search",
+                "sources": [{"url": "https://example.test/doc", "title": "Doc"}]
+            }
+        });
+        let open_page_item = json!({
+            "type": "web_search_call",
+            "id": "ws_open",
+            "status": "completed",
+            "action": {"type": "open_page", "url": "https://example.test/doc"}
+        });
+        let find_item = json!({
+            "type": "web_search_call",
+            "id": "ws_find",
+            "status": "completed",
+            "action": {"type": "find_in_page", "pattern": "needle", "url": null}
+        });
+        let message_item = json!({
+            "type": "message",
+            "id": "msg_done",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Found it."}]
+        });
+        recording.set_response_output(vec![search_item, open_page_item, find_item, message_item]);
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .post(format!("{api_url}/v1/responses"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "input": "Inspect docs",
+                "tools": [{"type": "web_search"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let resp_json: Value = resp.json().await.unwrap();
+        let output = resp_json["output"].as_array().unwrap();
+        assert_eq!(output.len(), 4);
+        assert_eq!(
+            output[1]["action"],
+            json!({"type": "open_page", "url": "https://example.test/doc"})
+        );
+        assert_eq!(
+            output[2]["action"],
+            json!({"type": "find_in_page", "pattern": "needle", "url": null})
+        );
+
+        let resp_stream = client
+            .post(format!("{api_url}/v1/responses"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "input": "Inspect docs",
+                "tools": [{"type": "web_search"}],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_stream.status(), reqwest::StatusCode::OK);
+        let resp_stream_text = resp_stream.text().await.unwrap();
+        assert!(resp_stream_text.contains("\"type\":\"open_page\""));
+        assert!(resp_stream_text.contains("\"type\":\"find_in_page\""));
+
+        let msg_res = client
+            .post(format!("{api_url}/v1/messages"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "max_tokens": 64,
+                "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+                "messages": [{"role": "user", "content": "Inspect docs"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(msg_res.status(), reqwest::StatusCode::OK);
+        let msg_json: Value = msg_res.json().await.unwrap();
+        let queries: Vec<&str> = msg_json["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|block| block["type"] == "server_tool_use")
+            .map(|block| block["input"]["query"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            queries,
+            vec![
+                "codex web search",
+                "open_page: https://example.test/doc",
+                "find_in_page: needle",
+            ]
+        );
+        assert_eq!(
+            msg_json["usage"]["server_tool_use"]["web_search_requests"],
+            3
+        );
+
+        let replay_res = client
+            .post(format!("{api_url}/v1/messages"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "max_tokens": 64,
+                "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+                "messages": [
+                    {"role": "user", "content": "Inspect docs"},
+                    {"role": "assistant", "content": msg_json["content"].clone()},
+                    {"role": "user", "content": "Summarize it."}
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_res.status(), reqwest::StatusCode::OK);
+
+        let msg_stream = client
+            .post(format!("{api_url}/v1/messages"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "max_tokens": 64,
+                "stream": true,
+                "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+                "messages": [{"role": "user", "content": "Inspect docs"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(msg_stream.status(), reqwest::StatusCode::OK);
+        let msg_stream_text = msg_stream.text().await.unwrap();
+        assert!(msg_stream_text.contains("open_page: https://example.test/doc"));
+        assert!(msg_stream_text.contains("find_in_page: needle"));
+
+        let chat_res = client
+            .post(format!("{api_url}/v1/chat/completions"))
+            .json(&json!({
+                "model": "gpt-5.5",
+                "messages": [{"role": "user", "content": "Inspect docs"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat_res.status(), reqwest::StatusCode::BAD_GATEWAY);
+        let chat_err: Value = chat_res.json().await.unwrap();
+        assert_eq!(chat_err["error"]["type"], "upstream_protocol_error");
 
         api_handle.abort();
         upstream_handle.abort();

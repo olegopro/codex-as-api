@@ -11,10 +11,11 @@ import re
 import sys
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from datetime import datetime, timezone
 from functools import partial
 from importlib.metadata import PackageNotFoundError, distribution
+from pathlib import Path
 from typing import Any, cast
 
 import anyio
@@ -164,9 +165,12 @@ _ANTHROPIC_COUNT_TOKENS_FIELDS = frozenset(
         "programmatic_tool_calling",
         "stop_sequences",
         "system",
+        "temperature",
         "thinking",
         "tool_choice",
         "tools",
+        "top_k",
+        "top_p",
     }
 )
 _INSPECT_FIELDS = frozenset(
@@ -206,13 +210,71 @@ _OPENAI_COMPACT_FIELDS = frozenset(
         "verbosity",
     }
 )
+_OPENAI_RESPONSES_FIELDS = frozenset(
+    {
+        "client_metadata",
+        "codex_metadata",
+        "include",
+        "input",
+        "instructions",
+        "memgen_request",
+        "metadata",
+        "model",
+        "multi_agent",
+        "parallel_tool_calls",
+        "previous_response_id",
+        "programmatic_tool_calling",
+        "prompt_cache_key",
+        "prompt_cache_options",
+        "reasoning",
+        "reasoning_effort",
+        "responses_lite",
+        "safety_identifier",
+        "service_tier",
+        "store",
+        "stream",
+        "stream_options",
+        "subagent",
+        "text",
+        "tool_choice",
+        "tools",
+        "user",
+        "verbosity",
+    }
+)
+_OPENAI_RESPONSES_COMPACT_FIELDS = frozenset(
+    {
+        "include",
+        "input",
+        "instructions",
+        "model",
+        "multi_agent",
+        "parallel_tool_calls",
+        "previous_response_id",
+        "programmatic_tool_calling",
+        "prompt_cache_key",
+        "prompt_cache_options",
+        "prompt_cache_retention",
+        "reasoning",
+        "reasoning_effort",
+        "responses_lite",
+        "safety_identifier",
+        "service_tier",
+        "text",
+        "tools",
+        "verbosity",
+    }
+)
 _ANTHROPIC_COMPACT_FIELDS = frozenset(
     (
         set(_ANTHROPIC_MESSAGES_FIELDS)
         | {
             "include",
             "prompt_cache_retention",
+            "temperature",
             "text",
+            "top_k",
+            "top_p",
         }
     )
     - {"stream", "subagent", "memgen_request"}
@@ -425,20 +487,110 @@ def _anthropic_output_format_from_body(body: dict[str, Any]) -> dict[str, Any] |
     return cast(dict[str, Any], output_format)
 
 
+def _is_unknown_model_fallback_enabled() -> bool:
+    raw = (os.getenv("CODEX_AS_API_FALLBACK_ON_UNKNOWN_MODEL") or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _is_anthropic_auto_compact_body(body: dict[str, Any] | None) -> bool:
+    if not isinstance(body, dict):
+        return False
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return False
+    last = msgs[-1]
+    if not isinstance(last, dict):
+        return False
+    text = json.dumps(last.get("content", ""), ensure_ascii=False)
+    return "create a detailed summary of the conversation so far" in text.lower()
+
+
+def _anthropic_compact_model(*, is_compact: bool = False, raw_body: dict[str, Any] | None = None) -> str:
+    override = (os.getenv("CODEX_AS_API_COMPACT_MODEL") or "").strip()
+    return override if override and (is_compact or _is_anthropic_auto_compact_body(raw_body)) else ""
+
+
+def _append_anthropic_usage_log(
+    *,
+    model: str,
+    backend_model: str,
+    usage: Mapping[str, Any] | None,
+    prompt_cache_key: str | None,
+    key_src: str,
+) -> None:
+    log_path = (os.getenv("CODEX_AS_API_USAGE_LOG") or "").strip() or (os.getenv("MAGI_USAGE_LOG") or "").strip()
+    if not log_path or not isinstance(usage, Mapping):
+        return
+    row = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "port": str(os.getenv("CODEX_AS_API_PORT") or 18080),
+        "model": model,
+        "backend_model": backend_model,
+        "input_tokens": usage.get("input_tokens") or 0,
+        "output_tokens": usage.get("output_tokens") or 0,
+        "cache_read_input_tokens": usage.get("cache_read_input_tokens") or 0,
+        "cache_creation_input_tokens": usage.get("cache_creation_input_tokens") or 0,
+        "key": prompt_cache_key,
+        "key_src": key_src,
+    }
+    try:
+        path = Path(log_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def _anthropic_backend_model(
     provider: ChatGPTOAuthProvider,
     client_model: object,
     *,
     snapshot: ModelCatalogSnapshot | None = None,
+    is_compact: bool = False,
+    raw_body: dict[str, Any] | None = None,
 ) -> tuple[ModelCatalogSnapshot, ModelCapability]:
-    if client_model is not None and not isinstance(client_model, str):
-        raise ChatGPTOAuthInvalidRequestError("model must be a string")
-    return provider.resolve_model(
-        cast(str | None, client_model),
-        anthropic_facade=True,
-        snapshot=snapshot,
-    )
-
+    if client_model is not None and (
+        not isinstance(client_model, str) or not client_model or client_model != client_model.strip()
+    ):
+        raise ChatGPTOAuthInvalidRequestError("model must be a non-empty string without surrounding whitespace")
+    compact_override = _anthropic_compact_model(is_compact=is_compact, raw_body=raw_body)
+    if compact_override:
+        return provider.resolve_model(
+            compact_override,
+            anthropic_facade=False,
+            snapshot=snapshot,
+        )
+    if client_model is None:
+        if not _is_unknown_model_fallback_enabled():
+            raise ChatGPTOAuthInvalidRequestError("model must be a non-empty string")
+        return provider.resolve_model(
+            None,
+            anthropic_facade=False,
+            snapshot=snapshot,
+        )
+    if isinstance(client_model, str) and client_model.startswith("claude-"):
+        subagent_override = (os.getenv("CODEX_AS_API_SUBAGENT_MODEL") or "").strip()
+        if subagent_override:
+            return provider.resolve_model(
+                subagent_override,
+                anthropic_facade=False,
+                snapshot=snapshot,
+            )
+    try:
+        return provider.resolve_model(
+            cast(str | None, client_model),
+            anthropic_facade=True,
+            snapshot=snapshot,
+        )
+    except ChatGPTOAuthModelNotFoundError:
+        if _is_unknown_model_fallback_enabled():
+            return provider.resolve_model(
+                None,
+                anthropic_facade=False,
+                snapshot=snapshot,
+            )
+        raise
 
 def _validate_anthropic_context_management(value: object) -> None:
     if value is None:
@@ -669,7 +821,7 @@ def _health_error_message(exc: BaseException) -> str:
 app = FastAPI(
     title="codex-as-api",
     description="Local OpenAI-compatible API server backed by ChatGPT/Codex OAuth.",
-    version="0.10.0",
+    version="1.0.3",
 )
 
 
@@ -958,11 +1110,15 @@ async def _chatgpt_oauth_error_handler(request: Request, exc: ChatGPTOAuthError)
             content=format_anthropic_error(status, _public_error_message(exc)),
         )
     error_type = _error_type(exc)
+    message = _public_error_message(exc)
+    if request.url.path == "/v1/images/generations" and isinstance(exc, ChatGPTOAuthProtocolError):
+        detail = re.sub(r"[A-Za-z0-9_-]{32,}", "[redacted]", str(exc))[:500]
+        message = f"{message}: {detail}"
     return JSONResponse(
         status_code=status,
         content={
             "error": {
-                "message": _public_error_message(exc),
+                "message": message,
                 "type": error_type,
                 "code": _error_code(exc),
             }
@@ -1682,6 +1838,8 @@ def _normalize_stop(stop: str | list[str] | None) -> list[str] | None:
         return None
     if isinstance(stop, str):
         return [stop]
+    if isinstance(stop, list) and not stop:
+        return None
     return list(stop)
 
 
@@ -1691,7 +1849,58 @@ def _max_tokens_from_request(req: ChatCompletionRequest) -> int | None:
     return req.max_tokens
 
 
-def _reject_unmapped_openai_controls(request: ChatCompletionRequest) -> None:
+def _validate_store_option(value: object) -> None:
+    if value is None:
+        return
+    if not isinstance(value, bool):
+        raise ChatGPTOAuthInvalidRequestError("store must be a boolean")
+    if value is True:
+        raise ChatGPTOAuthInvalidRequestError(
+            "store=true is not supported by the ChatGPT Codex OAuth transport"
+        )
+
+
+def _validate_stream_options(value: object, *, stream: bool) -> bool | None:
+    if value is None:
+        return None
+    if not stream:
+        raise ChatGPTOAuthInvalidRequestError("stream_options is only valid when stream=true")
+    if not isinstance(value, dict):
+        raise ChatGPTOAuthInvalidRequestError("stream_options must be an object")
+    unknown = sorted(set(value) - {"include_usage"})
+    if unknown:
+        raise ChatGPTOAuthInvalidRequestError(
+            "stream_options contains unsupported fields: " + ", ".join(unknown)
+        )
+    if "include_usage" in value and value["include_usage"] is not None and not isinstance(value["include_usage"], bool):
+        raise ChatGPTOAuthInvalidRequestError("stream_options.include_usage must be a boolean")
+    return cast(bool | None, value.get("include_usage"))
+
+
+def _validate_anthropic_sampling_hints(body: dict[str, Any]) -> None:
+    for field in ("temperature", "top_p"):
+        if field not in body:
+            continue
+        value = body[field]
+        if (
+            value is None
+            or isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+            or value > 1
+        ):
+            raise ChatGPTOAuthInvalidRequestError(f"{field} must be a number between 0 and 1")
+    if "top_k" in body:
+        parsed = as_js_safe_integer(body["top_k"])
+        if parsed is None or parsed <= 0:
+            raise ChatGPTOAuthInvalidRequestError("top_k must be a positive integer")
+
+
+def _reject_unmapped_openai_controls(request: ChatCompletionRequest) -> bool | None:
+    _validate_store_option(request.store)
+    if request.user is not None and not request.user.strip():
+        raise ChatGPTOAuthInvalidRequestError("user must be a non-empty string")
     controls = {
         "audio": request.audio,
         "function_call": request.function_call,
@@ -1705,8 +1914,6 @@ def _reject_unmapped_openai_controls(request: ChatCompletionRequest) -> None:
         "prompt_cache_retention": request.prompt_cache_retention,
         "response_format": request.response_format,
         "seed": request.seed,
-        "store": request.store,
-        "stream_options": request.stream_options,
         "temperature": request.temperature,
         "max_tokens": request.max_tokens,
         "max_completion_tokens": request.max_completion_tokens,
@@ -1714,12 +1921,12 @@ def _reject_unmapped_openai_controls(request: ChatCompletionRequest) -> None:
         "top_p": request.top_p,
         "frequency_penalty": request.frequency_penalty,
         "presence_penalty": request.presence_penalty,
-        "user": request.user,
         "web_search_options": request.web_search_options,
     }
     unsupported = [name for name, value in controls.items() if value is not None]
     if unsupported:
         raise ChatGPTOAuthInvalidRequestError("unsupported OpenAI controls: " + ", ".join(unsupported))
+    return _validate_stream_options(request.stream_options, stream=bool(request.stream))
 
 
 def _reject_explicit_null_fields(request: BaseModel, fields: tuple[str, ...]) -> None:
@@ -1729,6 +1936,8 @@ def _reject_explicit_null_fields(request: BaseModel, fields: tuple[str, ...]) ->
 
 
 def _reject_unmapped_image_controls(request: ImageGenerationRequest) -> None:
+    if request.user is not None and not request.user.strip():
+        raise ChatGPTOAuthInvalidRequestError("user must be a non-empty string")
     controls = {
         "background": request.background,
         "moderation": request.moderation,
@@ -1740,7 +1949,6 @@ def _reject_unmapped_image_controls(request: ImageGenerationRequest) -> None:
         "response_format": request.response_format,
         "stream": request.stream,
         "style": request.style,
-        "user": request.user,
     }
     unsupported = [name for name, value in controls.items() if value is not None]
     if unsupported:
@@ -1852,11 +2060,10 @@ def _messages_from_compact_body(
     if anthropic or any(key in body for key in ("system", "thinking", "tool_choice", "stop_sequences")):
         _strip_anthropic_cache_controls(body)
         _validate_anthropic_context_management(body.get("context_management"))
+        _validate_anthropic_sampling_hints(body)
         anthropic_model = body.get("model")
-        if not isinstance(anthropic_model, str) or not anthropic_model:
-            raise ChatGPTOAuthInvalidRequestError("model must be a non-empty string")
         anthropic_messages = cast(list[dict[str, Any]], messages_value)
-        max_tokens = _positive_integer_field(body, "max_tokens", required=True)
+        max_tokens = _positive_integer_field(body, "max_tokens", required=False)
         raw_tools = body.get("tools")
         if raw_tools is not None and not isinstance(raw_tools, list):
             raise ChatGPTOAuthInvalidRequestError("tools must be an array")
@@ -1864,16 +2071,15 @@ def _messages_from_compact_body(
         if raw_tool_choice is not None and not isinstance(raw_tool_choice, dict):
             raise ChatGPTOAuthInvalidRequestError("tool_choice must be an object")
         raw_stop = body.get("stop_sequences")
-        if raw_stop is not None:
-            raise ChatGPTOAuthInvalidRequestError(
-                "stop_sequences is not supported by the private Codex OAuth compact transport"
-            )
         raw_thinking = body.get("thinking")
         if raw_thinking is not None and not isinstance(raw_thinking, dict):
             raise ChatGPTOAuthInvalidRequestError("thinking must be an object")
         try:
-            messages, tools, converted_tool_choice, _stop, reasoning_effort, text = anthropic_request_to_internal(
+            messages, tools, _converted_tool_choice, _stop, reasoning_effort, text = anthropic_request_to_internal(
                 model=anthropic_model,
+                allow_missing_model=anthropic and (
+                    _is_unknown_model_fallback_enabled() or bool(_anthropic_compact_model(is_compact=True))
+                ),
                 messages=anthropic_messages,
                 system=body.get("system"),
                 tools=raw_tools,
@@ -1891,8 +2097,6 @@ def _messages_from_compact_body(
             )
         except ValueError as exc:
             raise ChatGPTOAuthInvalidRequestError(str(exc)) from exc
-        if converted_tool_choice is not None and converted_tool_choice != "auto":
-            raise ChatGPTOAuthInvalidRequestError("compact supports only Anthropic tool_choice.type=auto")
         return messages, tools, reasoning_effort, text, reasoning_summary, thinking_disabled
 
     try:
@@ -2158,7 +2362,7 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
     )
     if "responses_lite" in request.model_fields_set and request.responses_lite is None:
         raise ChatGPTOAuthInvalidRequestError("responses_lite must be a boolean or string when provided")
-    _reject_unmapped_openai_controls(request)
+    include_usage = _reject_unmapped_openai_controls(request)
     _reject_unsupported_generation_features(
         {
             field: getattr(request, field)
@@ -2396,7 +2600,7 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                     yield f"data: {json.dumps(chunk)}\n\n"
 
             # Usage summary chunk if available
-            if usage_dict is not None:
+            if usage_dict is not None and include_usage is not False:
                 u = usage_dict
                 prompt_tokens = cast(int, u["input_tokens"])
                 completion_tokens = cast(int, u["output_tokens"])
@@ -2615,10 +2819,10 @@ async def anthropic_count_tokens(http_request: Request) -> JSONResponse:
     try:
         _strip_anthropic_cache_controls(body)
         _validate_anthropic_context_management(body.get("context_management"))
-        if body.get("stop_sequences") is not None:
-            raise ChatGPTOAuthInvalidRequestError("stop_sequences is not supported by the Anthropic token count facade")
+        _validate_anthropic_sampling_hints(body)
         messages, tools, _tool_choice, _stop, _reasoning_effort, _text = anthropic_request_to_internal(
             model=body.get("model"),
+            allow_missing_model=_is_unknown_model_fallback_enabled(),
             messages=body.get("messages"),
             system=body.get("system"),
             tools=body.get("tools"),
@@ -2663,6 +2867,8 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
     try:
         body = await _request_json_object(http_request)
         cache_diagnostics.client_request(body, http_request.headers)
+        for _sampling_key in ("temperature", "top_p", "top_k"):
+            body.pop(_sampling_key, None)
         _reject_explicit_null_responses_lite(body)
         _reject_unknown_fields(body, _ANTHROPIC_MESSAGES_FIELDS)
         _reject_explicit_null_anthropic_fields(body)
@@ -2765,8 +2971,10 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
             if stream:
                 return StreamingResponse(message_events(message), media_type="text/event-stream")
             return JSONResponse(content=message)
+        client_model = body.get("model")
         messages, tools, tool_choice, stop, reasoning_effort, text = anthropic_request_to_internal(
-            model=body.get("model"),
+            model=client_model,
+            allow_missing_model=_is_unknown_model_fallback_enabled() or bool(_anthropic_compact_model(raw_body=body)),
             messages=body.get("messages"),
             system=body.get("system"),
             tools=body.get("tools"),
@@ -2800,12 +3008,6 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
         )
     # Anthropic-клиенту нужен полный контракт: forced tools, parallel и image detail.
     responses_lite = body.get("responses_lite", False if getattr(provider, "backend", BACKEND) == "codex" else None)
-    client_model = body.get("model")
-    if not isinstance(client_model, str) or not client_model:
-        return JSONResponse(
-            status_code=400,
-            content=format_anthropic_error(400, "model must be a non-empty string"),
-        )
     try:
         explicit_effort = body.get("reasoning_effort")
         if explicit_effort is not None and (not isinstance(explicit_effort, str) or not explicit_effort):
@@ -2830,6 +3032,7 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
             _anthropic_backend_model,
             provider,
             client_model,
+            raw_body=body,
         )
     except ChatGPTOAuthError as exc:
         status = _anthropic_error_status(exc)
@@ -2881,12 +3084,22 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
 
     suppress_thinking_output = thinking_disabled or effective_reasoning_effort in {"none", "disabled"}
 
+    display_client_model = client_model if isinstance(client_model, str) and client_model else request_model
+    key_src = (
+        "body"
+        if body.get("prompt_cache_key") is not None
+        else ("cc-session" if claude_session_id is not None else "none")
+    )
     if stream:
+        usage_log_enabled = bool(
+            (os.getenv("CODEX_AS_API_USAGE_LOG") or "").strip()
+            or (os.getenv("MAGI_USAGE_LOG") or "").strip()
+        )
 
         def _stream() -> Iterator[str]:
             request_id = f"msg_{uuid.uuid4().hex[:24]}"
             try:
-                yield from anthropic_stream_adapter(
+                for chunk in anthropic_stream_adapter(
                     provider.chat_stream(
                         messages,
                         model=request_model,
@@ -2912,13 +3125,29 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
                         service_tier=service_tier,
                         _prepared_request=prepared_request,
                     ),
-                    model=client_model,
+                    model=display_client_model,
                     request_id=request_id,
                     thinking_display=thinking_display,
                     backend_model=request_model,
                     thinking_disabled=suppress_thinking_output,
                     stop_sequences=local_stop_sequences,
-                )
+                ):
+                    if usage_log_enabled and chunk.startswith("event: message_delta\n"):
+                        for line in chunk.splitlines():
+                            if line.startswith("data: "):
+                                try:
+                                    payload_obj = json.loads(line[6:])
+                                    if isinstance(payload_obj, dict):
+                                        _append_anthropic_usage_log(
+                                            model=display_client_model,
+                                            backend_model=request_model,
+                                            usage=payload_obj.get("usage"),
+                                            prompt_cache_key=prompt_cache_key,
+                                            key_src=key_src,
+                                        )
+                                except ValueError:
+                                    pass
+                    yield chunk
             except Exception as exc:  # noqa: BLE001 - serialize runtime stream failures in-band
                 if (context := diagnostic_context()) is not None:
                     context["failed"] = True
@@ -2979,7 +3208,7 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
     try:
         result = internal_response_to_anthropic(
             response,
-            client_model,
+            display_client_model,
             request_id,
             thinking_display=thinking_display,
             backend_model=request_model,
@@ -2992,6 +3221,13 @@ async def anthropic_messages(http_request: Request) -> JSONResponse | StreamingR
             status_code=status,
             content=format_anthropic_error(status, _public_error_message(exc)),
         )
+    _append_anthropic_usage_log(
+        model=display_client_model,
+        backend_model=request_model,
+        usage=result.get("usage") if isinstance(result, dict) else None,
+        prompt_cache_key=prompt_cache_key,
+        key_src=key_src,
+    )
     return JSONResponse(
         content=result,
     )
@@ -3071,8 +3307,7 @@ async def compact(request: Request) -> JSONResponse:
     body = await _request_json_object(request)
     _reject_explicit_null_responses_lite(body)
     is_anthropic_compact = request.url.path == "/v1/messages/compact"
-    if is_anthropic_compact:
-        _claude_code_session_id(request.headers)
+    claude_session_id = _claude_code_session_id(request.headers) if is_anthropic_compact else None
     _reject_unknown_fields(
         body,
         _ANTHROPIC_COMPACT_FIELDS if is_anthropic_compact else _OPENAI_COMPACT_FIELDS,
@@ -3092,11 +3327,9 @@ async def compact(request: Request) -> JSONResponse:
         thinking_disabled,
     ) = _messages_from_compact_body(body, anthropic=is_anthropic_compact)
     if is_anthropic_compact:
-        compact_parallel_tool_calls = anthropic_parallel_tool_calls(
+        anthropic_parallel_tool_calls(
             cast(dict[str, Any] | None, body.get("tool_choice"))
         )
-        if compact_parallel_tool_calls is True:
-            raise ChatGPTOAuthInvalidRequestError("messages compact cannot preserve disable_parallel_tool_use=false")
     nested_reasoning = body.get("reasoning")
     nested_effort: object = None
     if nested_reasoning is not None:
@@ -3128,6 +3361,8 @@ async def compact(request: Request) -> JSONResponse:
             _anthropic_backend_model,
             provider,
             requested_model,
+            is_compact=True,
+            raw_body=body,
         )
     else:
         resolved_model = await run_in_threadpool(
@@ -3153,6 +3388,9 @@ async def compact(request: Request) -> JSONResponse:
         "_resolved_model": resolved_model,
     }
     if is_anthropic_compact:
+        prompt_cache_key = _anthropic_prompt_cache_key(body, claude_session_id)
+        if prompt_cache_key is not None:
+            compact_options["prompt_cache_key"] = prompt_cache_key
         service_tier = _anthropic_service_tier(body)
         if service_tier is not None:
             compact_options["service_tier"] = service_tier
@@ -3179,6 +3417,285 @@ async def compact(request: Request) -> JSONResponse:
     return JSONResponse(
         content={"checkpoint": checkpoint},
     )
+
+
+def _parse_responses_tool_choice(value: object) -> str | dict[str, Any] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if value not in {"auto", "none", "required"}:
+            raise ChatGPTOAuthInvalidRequestError(
+                "tool_choice must be one of: auto, none, required, or a tool choice object"
+            )
+        return value
+    if not isinstance(value, dict):
+        raise ChatGPTOAuthInvalidRequestError("tool_choice must be a string or object")
+    if value.get("type") == "function":
+        if isinstance(value.get("name"), str) and value["name"]:
+            return {"type": "function", "name": value["name"]}
+        func = value.get("function")
+        if isinstance(func, dict) and isinstance(func.get("name"), str) and func["name"]:
+            return {"type": "function", "name": func["name"]}
+        raise ChatGPTOAuthInvalidRequestError("tool_choice function requires a non-empty name")
+    if value.get("type") in {"web_search", "web_search_preview"}:
+        return {"type": "web_search"}
+    raise ChatGPTOAuthInvalidRequestError("tool_choice.type must be function or web_search")
+
+
+def _extract_responses_reasoning_summary(reasoning: object) -> tuple[object, str | None]:
+    if reasoning is None:
+        return None, None
+    if not isinstance(reasoning, dict):
+        raise ChatGPTOAuthInvalidRequestError("reasoning must be an object")
+    summary = reasoning.get("summary")
+    if summary is not None and (not isinstance(summary, str) or summary not in {"auto", "concise", "detailed", "none"}):
+        raise ChatGPTOAuthInvalidRequestError(
+            "reasoning.summary must be one of: auto, concise, detailed, none"
+        )
+    rest = {k: v for k, v in reasoning.items() if k != "summary"}
+    return (rest if rest else None), cast(str | None, summary)
+
+
+@app.post("/v1/responses", response_model=None)
+async def openai_responses(http_request: Request) -> JSONResponse | StreamingResponse:
+    provider = _get_provider()
+    body = await _request_json_object(http_request)
+    _reject_explicit_null_responses_lite(body)
+    _reject_unknown_fields(body, _OPENAI_RESPONSES_FIELDS)
+    for field in (
+        "model",
+        "input",
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "prompt_cache_key",
+        "safety_identifier",
+        "user",
+        "multi_agent",
+        "programmatic_tool_calling",
+    ):
+        if field in body and body[field] is None:
+            raise ChatGPTOAuthInvalidRequestError(f"{field} must not be null")
+    if "input" not in body:
+        raise ChatGPTOAuthInvalidRequestError("input is required")
+    _validate_store_option(body.get("store"))
+    stream = body.get("stream", False)
+    if not isinstance(stream, bool):
+        raise ChatGPTOAuthInvalidRequestError("stream must be a boolean")
+    _validate_stream_options(body.get("stream_options"), stream=stream)
+    if body.get("user") is not None and (not isinstance(body["user"], str) or not body["user"].strip()):
+        raise ChatGPTOAuthInvalidRequestError("user must be a non-empty string")
+    if "multi_agent" in body or "programmatic_tool_calling" in body or "safety_identifier" in body:
+        _reject_unsupported_generation_features(
+            {
+                k: body[k]
+                for k in ("multi_agent", "programmatic_tool_calling", "safety_identifier")
+                if k in body
+            }
+        )
+    for str_field in (
+        "instructions",
+        "prompt_cache_key",
+        "previous_response_id",
+        "service_tier",
+        "verbosity",
+    ):
+        val = body.get(str_field)
+        if val is not None and not isinstance(val, str):
+            raise ChatGPTOAuthInvalidRequestError(f"{str_field} must be a string when provided")
+    parallel_tool_calls = body.get("parallel_tool_calls")
+    if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
+        raise ChatGPTOAuthInvalidRequestError("parallel_tool_calls must be a boolean")
+    codex_metadata = body.get("codex_metadata")
+    if codex_metadata is not None and not isinstance(codex_metadata, bool):
+        raise ChatGPTOAuthInvalidRequestError("codex_metadata must be a boolean")
+    for dict_field in ("text", "prompt_cache_options"):
+        val = body.get(dict_field)
+        if val is not None and not isinstance(val, dict):
+            raise ChatGPTOAuthInvalidRequestError(f"{dict_field} must be an object when provided")
+    client_metadata = body.get("client_metadata")
+    if client_metadata is not None and (
+        not isinstance(client_metadata, dict)
+        or any(not isinstance(k, str) or not isinstance(v, str) for k, v in client_metadata.items())
+    ):
+        raise ChatGPTOAuthInvalidRequestError("client_metadata must be an object mapping strings to strings")
+    subagent = _resolve_subagent(
+        body.get("subagent"),
+        http_request.headers.get("x-openai-subagent"),
+    )
+    memgen_request = _resolve_memgen_request(
+        body.get("memgen_request"),
+        http_request.headers.get("x-openai-memgen-request"),
+    )
+    cleaned_reasoning, reasoning_summary = _extract_responses_reasoning_summary(body.get("reasoning"))
+    legacy_effort = body.get("reasoning_effort")
+    if legacy_effort is not None and not isinstance(legacy_effort, str):
+        raise ChatGPTOAuthInvalidRequestError("reasoning_effort must be a non-empty string when provided")
+    reasoning_effort, reasoning_mode, reasoning_context = _reasoning_fields(
+        cast(str | None, legacy_effort),
+        cleaned_reasoning,
+    )
+    requested_model = body.get("model")
+    if requested_model is not None and not isinstance(requested_model, str):
+        raise ChatGPTOAuthInvalidRequestError("model must be a string")
+    resolved_model = await run_in_threadpool(provider.resolve_model, requested_model)
+    nested_effort = cleaned_reasoning.get("effort") if isinstance(cleaned_reasoning, dict) else None
+    _validate_configured_reasoning_effort(
+        resolved_model[1],
+        reasoning_effort,
+        request_has_effort=legacy_effort is not None or nested_effort is not None,
+    )
+    tool_choice = _parse_responses_tool_choice(body.get("tool_choice"))
+    raw_tools = body.get("tools")
+    if raw_tools is not None and not isinstance(raw_tools, list):
+        raise ChatGPTOAuthInvalidRequestError("tools must be an array")
+    raw_include = body.get("include")
+    if raw_include is not None and (
+        not isinstance(raw_include, list) or any(not isinstance(item, str) or not item.strip() for item in raw_include)
+    ):
+        raise ChatGPTOAuthInvalidRequestError("include must be an array of non-empty strings")
+    options: dict[str, Any] = {
+        "model": resolved_model[1].slug,
+        "input": body.get("input"),
+        "instructions": body.get("instructions"),
+        "tools": raw_tools,
+        "tool_choice": tool_choice,
+        "parallel_tool_calls": parallel_tool_calls,
+        "reasoning_effort": reasoning_effort,
+        "reasoning_mode": reasoning_mode,
+        "reasoning_context": reasoning_context,
+        "reasoning_summary": reasoning_summary,
+        "prompt_cache_key": body.get("prompt_cache_key"),
+        "subagent": subagent,
+        "memgen_request": memgen_request,
+        "previous_response_id": body.get("previous_response_id"),
+        "service_tier": body.get("service_tier"),
+        "text": body.get("text"),
+        "client_metadata": client_metadata,
+        "codex_metadata": codex_metadata,
+        "responses_lite": body.get("responses_lite"),
+        "safety_identifier": body.get("safety_identifier"),
+        "prompt_cache_options": body.get("prompt_cache_options"),
+        "verbosity": body.get("verbosity"),
+        "include": raw_include,
+        "_resolved_model": resolved_model,
+    }
+    prepared = await run_in_threadpool(lambda: provider._native_responses_payload(**options))
+    if stream:
+
+        def _stream() -> Iterator[str]:
+            try:
+                for event in provider._stream_responses_payload(prepared):
+                    event_type = event.get("type") if isinstance(event.get("type"), str) else "message"
+                    yield f"event: {event_type}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+            except Exception as exc:  # noqa: BLE001
+                error_type = _error_type(exc)
+                error = {
+                    "type": "error",
+                    "error": {
+                        "message": _public_error_message(exc),
+                        "type": error_type,
+                        "code": _error_code(exc),
+                    },
+                }
+                yield f"event: error\ndata: {json.dumps(error, ensure_ascii=False)}\n\n"
+
+        chunks = _stream()
+        return StreamingResponse(
+            _anthropic_heartbeat(chunks, cancel=prepared.cancel, ping=": ping\n\n"),
+            media_type="text/event-stream",
+        )
+
+    response_obj = await _anthropic_nonstream_call(
+        http_request,
+        lambda: provider.create_response(_prepared_request=prepared),
+        prepared.cancel,
+    )
+    return JSONResponse(content=response_obj)
+
+
+@app.post("/v1/responses/compact")
+async def openai_responses_compact(http_request: Request) -> JSONResponse:
+    provider = _get_provider()
+    body = await _request_json_object(http_request)
+    _reject_explicit_null_responses_lite(body)
+    _reject_unknown_fields(body, _OPENAI_RESPONSES_COMPACT_FIELDS)
+    for field in ("model", "input", "tools", "parallel_tool_calls", "prompt_cache_key"):
+        if field in body and body[field] is None:
+            raise ChatGPTOAuthInvalidRequestError(f"{field} must not be null")
+    if "input" not in body:
+        raise ChatGPTOAuthInvalidRequestError("input is required")
+    if "multi_agent" in body or "programmatic_tool_calling" in body or "safety_identifier" in body:
+        _reject_unsupported_generation_features(
+            {
+                k: body[k]
+                for k in ("multi_agent", "programmatic_tool_calling", "safety_identifier")
+                if k in body
+            }
+        )
+    for field in ("safety_identifier", "include", "prompt_cache_retention"):
+        if body.get(field) is not None:
+            raise ChatGPTOAuthInvalidRequestError(f"{field} is not supported by the compact facade")
+    for str_field in (
+        "instructions",
+        "prompt_cache_key",
+        "previous_response_id",
+        "service_tier",
+        "verbosity",
+    ):
+        val = body.get(str_field)
+        if val is not None and not isinstance(val, str):
+            raise ChatGPTOAuthInvalidRequestError(f"{str_field} must be a string when provided")
+    parallel_tool_calls = body.get("parallel_tool_calls")
+    if parallel_tool_calls is not None and not isinstance(parallel_tool_calls, bool):
+        raise ChatGPTOAuthInvalidRequestError("parallel_tool_calls must be a boolean")
+    for dict_field in ("text", "prompt_cache_options"):
+        val = body.get(dict_field)
+        if val is not None and not isinstance(val, dict):
+            raise ChatGPTOAuthInvalidRequestError(f"{dict_field} must be an object when provided")
+    cleaned_reasoning, reasoning_summary = _extract_responses_reasoning_summary(body.get("reasoning"))
+    legacy_effort = body.get("reasoning_effort")
+    if legacy_effort is not None and not isinstance(legacy_effort, str):
+        raise ChatGPTOAuthInvalidRequestError("reasoning_effort must be a non-empty string when provided")
+    reasoning_effort, reasoning_mode, reasoning_context = _reasoning_fields(
+        cast(str | None, legacy_effort),
+        cleaned_reasoning,
+    )
+    requested_model = body.get("model")
+    if requested_model is not None and not isinstance(requested_model, str):
+        raise ChatGPTOAuthInvalidRequestError("model must be a string")
+    resolved_model = await run_in_threadpool(provider.resolve_model, requested_model)
+    nested_effort = cleaned_reasoning.get("effort") if isinstance(cleaned_reasoning, dict) else None
+    _validate_configured_reasoning_effort(
+        resolved_model[1],
+        reasoning_effort,
+        request_has_effort=legacy_effort is not None or nested_effort is not None,
+    )
+    raw_tools = body.get("tools")
+    if raw_tools is not None and not isinstance(raw_tools, list):
+        raise ChatGPTOAuthInvalidRequestError("tools must be an array")
+    compacted = await run_in_threadpool(
+        lambda: provider.compact_responses(
+            model=resolved_model[1].slug,
+            input=body.get("input"),
+            instructions=body.get("instructions"),
+            tools=raw_tools,
+            parallel_tool_calls=body.get("parallel_tool_calls"),
+            reasoning_effort=reasoning_effort,
+            reasoning_mode=reasoning_mode,
+            reasoning_context=reasoning_context,
+            reasoning_summary=reasoning_summary,
+            responses_lite=body.get("responses_lite"),
+            previous_response_id=body.get("previous_response_id"),
+            prompt_cache_key=body.get("prompt_cache_key"),
+            prompt_cache_options=body.get("prompt_cache_options"),
+            service_tier=body.get("service_tier"),
+            text=body.get("text"),
+            verbosity=body.get("verbosity"),
+            _resolved_model=resolved_model,
+        )
+    )
+    return JSONResponse(content=compacted)
 
 
 # ------------------------------------------------------------------

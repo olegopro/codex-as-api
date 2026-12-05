@@ -131,7 +131,7 @@ def test_stream_error_stays_in_client_response_but_not_logs(diagnostic_log, monk
 
     monkeypatch.setattr(server, "_get_provider", lambda: Provider())
     model = type("Model", (), {"slug": "gpt-test"})()
-    monkeypatch.setattr(server, "_anthropic_backend_model", lambda *a: (None, model))
+    monkeypatch.setattr(server, "_anthropic_backend_model", lambda *a, **kw: (None, model))
     monkeypatch.setattr(server, "_validate_configured_reasoning_effort", lambda *a, **kw: None)
     caplog.set_level(logging.WARNING)
     response = TestClient(server.app, raise_server_exceptions=False).post("/v1/messages", json={

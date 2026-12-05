@@ -28,7 +28,7 @@ _TIMEOUT = 35.0
 _QUERY_LIMIT = 128
 
 
-class QueryTooLong(Exception):
+class QueryTooLongError(Exception):
     """Запрос длиннее `_QUERY_LIMIT`: поиск не выполняется, причину получает модель."""
 
     def __init__(self, length: int) -> None:
@@ -157,7 +157,7 @@ async def execute(request: SearchRequest) -> list[dict[str, str]]:
         query += " (" + " OR ".join("site:" + d for d in request.allowed) + ")"
     query += "".join(" -site:" + d for d in request.blocked)
     if len(query) > _QUERY_LIMIT:
-        raise QueryTooLong(len(query))
+        raise QueryTooLongError(len(query))
     process = await asyncio.create_subprocess_exec(
         *command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
@@ -208,7 +208,7 @@ async def search_message(request: SearchRequest, model: str) -> dict[str, Any]:
     else:
         try:
             rows = await execute(request)
-        except QueryTooLong as exc:
+        except QueryTooLongError as exc:
             text = (f"WebSearch error: query_too_long ({exc.length} > {_QUERY_LIMIT} characters); "
                     f"no search was performed. Retry with a shorter query.")
             diagnostic_emit("search_error", reason="query_too_long", search_requests=0)

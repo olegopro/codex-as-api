@@ -205,6 +205,9 @@ Console entrypoint `codex_as_api.cli:main` отключает серверную
   `</block>` внутренних вызовов Claude Code. Клиент получает обрезанный текст,
   `stop_reason: stop_sequence` и сам маркер. Upstream дочитывается до завершения:
   usage учитывает весь фактически созданный вывод, ошибки после маркера не скрываются.
+- Native `/v1/responses` использует тот же публичный stream и полный `input`;
+  `previous_response_id` разворачивается только локальной цепочкой и не уходит
+  upstream. `/v1/responses/compact` отклоняется явным 400 до POST.
 - Запрещённые preview-параметры не отправляются, включая `max_output_tokens`,
   `metadata`, `temperature` и HTTP `previous_response_id`.
 - Потолок Anthropic `max_tokens` нельзя объявлять гарантированным upstream cap:

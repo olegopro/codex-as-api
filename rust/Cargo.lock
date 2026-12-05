@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "codex-as-api"
-version = "0.10.0"
+version = "1.0.3"
 dependencies = [
  "axum",
  "base64",
