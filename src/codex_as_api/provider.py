@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import http.client
 import io
@@ -843,8 +844,12 @@ class ChatGPTOAuthProvider:
                 raw_socket = network_stream.get_extra_info("socket")
                 if raw_socket is not None:
                     # close() не прерывает recv другого потока без shutdown().
-                    with suppress(OSError):
+                    # Linux EBADF означает, что дескриптор уже закрыт — требуемое состояние достигнуто.
+                    try:
                         raw_socket.shutdown(socket.SHUT_RDWR)
+                    except OSError as exc:
+                        socket_shutdown = exc.errno == errno.EBADF
+                    else:
                         socket_shutdown = True
                 network_stream.close()
             if response is not None:
