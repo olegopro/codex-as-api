@@ -411,14 +411,11 @@ an explicitly configured local search command on Messages; see [SIWC.md](SIWC.md
 It returns real plain-text sources and a search-count event, not fabricated
 Anthropic encrypted citations. Other hosted Anthropic `web_search` declarations
 are rejected with HTTP 400 on Messages, token-counting, and compact requests.
-OpenAI Responses cannot supply
-the Anthropic server-tool provenance and encrypted lifecycle fields required to
-translate a hosted result losslessly, so the gateway does not approximate that
-protocol. Provider output containing an unexpected hosted web-search call is an
-upstream protocol error instead of a fabricated Anthropic result block.
-Replayed `server_tool_use`, `web_search_tool_result`, text/content `document`,
-and `search_result` history blocks are rendered into structured text context;
-base64 PDF documents degrade to extracted text rather than rejecting the conversation.
+Native `/v1/responses` retains the upstream hosted WebSearch bridge and raw
+`web_search_call` items. Replayed `server_tool_use`, `web_search_tool_result`,
+text/content `document`, and `search_result` history blocks are rendered into
+structured text context; base64 PDF documents degrade to extracted text rather
+than rejecting the conversation.
 
 Completed responses require authoritative final token usage and a real
 `response.completed` event. Emitted function calls map to `tool_calls` or
